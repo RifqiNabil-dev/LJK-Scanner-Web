@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { AlertTriangle, Camera, Loader2, Maximize2 } from "lucide-react";
+import { AlertTriangle, Camera, Loader2, Maximize2, Sparkles } from "lucide-react";
 import { toast } from "sonner";
+import { AiScanReview } from "@/components/tabs/AiScanReview";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -14,10 +15,10 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { isApiError, scanSheet } from "@/lib/api";
+import { confirmAiResult, isApiError, scanAiSheet, scanSheet } from "@/lib/api";
 import { formatScore, toImageSrc } from "@/lib/format";
 import { optimizeScanImage } from "@/lib/image";
-import type { Exam, ScanResult } from "@/types/omr";
+import type { AiGradedItem, AiScanDraft, Exam, ScanResult } from "@/types/omr";
 
 interface ScanTabProps {
   activeExam: Exam | null;
@@ -37,16 +38,21 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
 
   const [studentIdentifier, setStudentIdentifier] = useState("");
   const [isScanning, setIsScanning] = useState(false);
-  const [result, setResult] = useState<ScanResult | null>(null);
+  const [isSavingAi, setIsSavingAi] = useState(false);
+  const [omrResult, setOmrResult] = useState<ScanResult | null>(null);
+  const [aiDraft, setAiDraft] = useState<AiScanDraft | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
+  const [previewItem, setPreviewItem] = useState<AiGradedItem | null>(null);
+
+  const isAiExam = activeExam?.exam_type === "ai_vision";
 
   useEffect(() => {
     return () => abortRef.current?.abort();
   }, []);
 
   const handleOpenCamera = () => {
-    if (!studentIdentifier.trim()) {
+    if (!isAiExam && !studentIdentifier.trim()) {
       setError("Isi nama atau nomor absen siswa sebelum memotret LJK.");
       nameInputRef.current?.focus();
       return;
@@ -85,23 +91,39 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
         return;
       }
 
-      const data = await scanSheet(
-        activeExam.id,
-        studentIdentifier.trim(),
-        preparedFile,
-        controller.signal
-      );
-      if (controller.signal.aborted) {
-        return;
+      if (isAiExam) {
+        const draft = await scanAiSheet(
+          activeExam.id,
+          studentIdentifier.trim(),
+          preparedFile,
+          controller.signal
+        );
+        if (controller.signal.aborted) {
+          return;
+        }
+        setAiDraft(draft);
+        setOmrResult(null);
+        toast.success("Koreksi otomatis selesai — silakan tinjau nilai sebelum disimpan");
+      } else {
+        const data = await scanSheet(
+          activeExam.id,
+          studentIdentifier.trim(),
+          preparedFile,
+          controller.signal
+        );
+        if (controller.signal.aborted) {
+          return;
+        }
+        setOmrResult(data);
+        setAiDraft(null);
+        setStudentIdentifier("");
+        toast.success(`LJK ${data.student_identifier} berhasil dikoreksi`);
       }
-      setResult(data);
-      setStudentIdentifier("");
-      toast.success(`LJK ${data.student_identifier} berhasil dikoreksi`);
     } catch (err) {
       if (controller.signal.aborted) {
         return;
       }
-      const message = isApiError(err) ? err.message : "Gagal mengirim foto LJK.";
+      const message = isApiError(err) ? err.message : "Gagal mengirim foto lembar jawaban.";
       setError(message);
       toast.error("Koreksi gagal");
     } finally {
@@ -111,9 +133,38 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
     }
   };
 
+  const handleConfirmAiSave = async (
+    finalStudentIdentifier: string,
+    finalItems: AiGradedItem[]
+  ) => {
+    if (!activeExam) {
+      return;
+    }
+    setIsSavingAi(true);
+    setError(null);
+    try {
+      const saved = await confirmAiResult(activeExam.id, {
+        student_identifier: finalStudentIdentifier,
+        items: finalItems,
+      });
+      toast.success(
+        `Nilai ${saved.student_identifier} (${formatScore(saved.score)}) tersimpan ke Rekap`
+      );
+      setAiDraft(null);
+      setStudentIdentifier("");
+      setIsPreviewOpen(false);
+    } catch (err) {
+      const message = isApiError(err) ? err.message : "Gagal menyimpan nilai ke rekap.";
+      setError(message);
+      toast.error("Gagal menyimpan nilai");
+    } finally {
+      setIsSavingAi(false);
+    }
+  };
+
   if (!activeExam) {
     return (
-      <Card className="border border-slate-200 bg-white ring-0">
+      <Card className="border border-border bg-card ring-0">
         <CardHeader>
           <CardTitle className="text-base font-semibold">Scan LJK</CardTitle>
           <CardDescription>
@@ -124,7 +175,7 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
           <Button
             type="button"
             variant="outline"
-            className={`h-10 border-slate-200 bg-white ${PRESS}`}
+            className={`h-10 border-border bg-card text-foreground hover:bg-secondary ${PRESS}`}
             onClick={onSwitchToCreate}
           >
             Buat ujian baru
@@ -134,17 +185,38 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
     );
   }
 
+  const activePreviewBase64 = aiDraft?.preview_image_base64 ?? omrResult?.preview_image_base64 ?? "";
+  const activePreviewSrc = activePreviewBase64 ? toImageSrc(activePreviewBase64) : "";
+  const activePreviewTitle = aiDraft?.student_identifier ?? omrResult?.student_identifier ?? "Siswa";
+
   return (
     <div className="space-y-4 pb-[calc(7rem+env(safe-area-inset-bottom))] sm:pb-0">
-      <Card className="border border-slate-200 bg-white ring-0">
+      <Card className="border border-border bg-card ring-0">
         <CardHeader>
-          <CardTitle className="text-base font-semibold text-slate-900">
-            {activeExam.title}
-          </CardTitle>
-          <CardDescription>Kelas {activeExam.class_name}</CardDescription>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="text-base font-semibold text-foreground">
+                {activeExam.title}
+              </CardTitle>
+              <CardDescription>Kelas {activeExam.class_name}</CardDescription>
+            </div>
+            {isAiExam ? (
+              <Badge
+                variant="outline"
+                className="border-brand-accent/50 bg-brand-accent/10 text-foreground"
+              >
+                <Sparkles className="size-3 text-brand-accent" aria-hidden="true" />
+                Mode Auto Asesmen
+              </Badge>
+            ) : null}
+          </div>
         </CardHeader>
         <CardContent className="space-y-1.5">
-          <Label htmlFor="student-identifier">Nama / No. absen siswa</Label>
+          <Label htmlFor="student-identifier">
+            {isAiExam
+              ? "Nama / No. absen siswa (opsional — Auto baca dari kertas)"
+              : "Nama / No. absen siswa"}
+          </Label>
           <Input
             id="student-identifier"
             ref={nameInputRef}
@@ -155,13 +227,17 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
                 setError(null);
               }
             }}
-            placeholder="Contoh: 12 - Budi Santoso"
+            placeholder={
+              isAiExam
+                ? "Kosongkan untuk deteksi otomatis atau ketik manual"
+                : "Contoh: 12 - Budi Santoso"
+            }
             autoComplete="off"
             enterKeyHint="done"
             maxLength={120}
-            disabled={isScanning}
-            aria-invalid={error !== null && !studentIdentifier.trim()}
-            className="h-12 border-slate-200 bg-white"
+            disabled={isScanning || isSavingAi}
+            aria-invalid={!isAiExam && error !== null && !studentIdentifier.trim()}
+            className="h-12 border-border bg-background text-foreground placeholder:text-text-tertiary"
           />
         </CardContent>
       </Card>
@@ -169,9 +245,9 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
       {error ? (
         <div
           role="alert"
-          className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50/70 p-3 text-sm text-red-800"
+          className="flex items-start gap-2.5 rounded-lg border border-status-bad/30 bg-status-bad-bg p-3 text-sm text-status-bad"
         >
-          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-red-600" aria-hidden="true" />
+          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-bad" aria-hidden="true" />
           <p>{error}</p>
         </div>
       ) : null}
@@ -186,20 +262,51 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
             transition={{ duration: 0.15, ease: EASE_OUT }}
             role="status"
             aria-live="polite"
-            className="flex items-center gap-3 rounded-xl border border-slate-200 bg-white p-4 text-sm text-slate-600"
+            className="flex items-center gap-3 rounded-xl border border-border bg-card p-4 text-sm text-muted-foreground"
           >
-            <Loader2 className="size-5 animate-spin text-emerald-600" aria-hidden="true" />
-            Mengirim dan mengoreksi foto LJK...
+            <Loader2 className="size-5 animate-spin text-brand-accent" aria-hidden="true" />
+            {isAiExam
+              ? "Model sedang membaca tulisan tangan dan mengoreksi jawaban..."
+              : "Mengirim dan mengoreksi foto LJK..."}
           </motion.div>
-        ) : result ? (
+        ) : aiDraft ? (
           <motion.div
-            key={String(result.result_id)}
+            key="ai-draft"
             initial={reduceMotion ? false : { opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.22, ease: EASE_OUT }}
           >
-            <ResultCard result={result} onOpenPreview={() => setIsPreviewOpen(true)} />
+            <AiScanReview
+              draft={aiDraft}
+              isSaving={isSavingAi}
+              onOpenPreview={(item) => {
+                setPreviewItem(item ?? null);
+                setIsPreviewOpen(true);
+              }}
+              onDiscard={() => {
+                setAiDraft(null);
+                setPreviewItem(null);
+                setError(null);
+              }}
+              onConfirmSave={(name, items) => void handleConfirmAiSave(name, items)}
+            />
+          </motion.div>
+        ) : omrResult ? (
+          <motion.div
+            key={String(omrResult.result_id)}
+            initial={reduceMotion ? false : { opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.22, ease: EASE_OUT }}
+          >
+            <ResultCard
+              result={omrResult}
+              onOpenPreview={() => {
+                setPreviewItem(null);
+                setIsPreviewOpen(true);
+              }}
+            />
           </motion.div>
         ) : null}
       </AnimatePresence>
@@ -213,35 +320,51 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
         onChange={(event) => void handleFileChange(event)}
       />
 
-      <div className="fixed inset-x-0 bottom-0 z-20 border-t border-slate-200 bg-white px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:static sm:border-0 sm:bg-transparent sm:p-0">
+      <div className="fixed inset-x-0 bottom-0 z-20 border-t border-border bg-card px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:static sm:border-0 sm:bg-transparent sm:p-0">
         <Button
           type="button"
           onClick={handleOpenCamera}
-          disabled={isScanning}
-          className={`h-14 min-h-14 w-full gap-2 bg-emerald-600 text-base font-semibold text-white hover:bg-emerald-700 sm:w-auto sm:px-6 ${PRESS}`}
+          disabled={isScanning || isSavingAi}
+          className={`h-14 min-h-14 w-full gap-2 bg-primary text-base font-semibold text-primary-foreground hover:bg-primary/90 sm:w-auto sm:px-6 ${PRESS}`}
         >
           {isScanning ? (
             <Loader2 className="size-5 animate-spin" aria-hidden="true" />
           ) : (
             <Camera className="size-5" aria-hidden="true" />
           )}
-          Ambil Foto LJK
+          {isAiExam ? "Ambil Foto Lembar Jawaban" : "Ambil Foto LJK"}
         </Button>
       </div>
 
-      {result && toImageSrc(result.preview_image_base64) ? (
-        <Dialog open={isPreviewOpen} onOpenChange={setIsPreviewOpen}>
-          <DialogContent className="max-h-[92dvh] overflow-auto border border-slate-200 bg-white sm:max-w-3xl">
+      {activePreviewSrc ? (
+        <Dialog
+          open={isPreviewOpen}
+          onOpenChange={(open) => {
+            setIsPreviewOpen(open);
+            if (!open) {
+              setPreviewItem(null);
+            }
+          }}
+        >
+          <DialogContent className="max-h-[92dvh] overflow-auto border border-border bg-card sm:max-w-3xl">
             <DialogHeader>
-              <DialogTitle>Pratinjau koreksi - {result.student_identifier}</DialogTitle>
+              <DialogTitle>
+                {previewItem
+                  ? `Pratinjau lembar · No. ${previewItem.number}`
+                  : `Pratinjau lembar - ${activePreviewTitle}`}
+              </DialogTitle>
               <DialogDescription>
-                Foto LJK dengan hasil deteksi jawaban.
+                {previewItem
+                  ? `Jawaban siswa: ${previewItem.student_answer || "(Kosong)"} · Kunci: ${previewItem.expected_answer}`
+                  : isAiExam
+                    ? "Foto lembar jawaban siswa yang dipindai."
+                    : "Foto LJK dengan hasil deteksi jawaban."}
               </DialogDescription>
             </DialogHeader>
             <img
-              src={toImageSrc(result.preview_image_base64)}
-              alt={`Hasil koreksi LJK ${result.student_identifier}`}
-              className="w-full rounded-lg border border-slate-200"
+              src={activePreviewSrc}
+              alt={`Hasil koreksi ${activePreviewTitle}`}
+              className="w-full rounded-lg border border-border"
             />
           </DialogContent>
         </Dialog>
@@ -259,28 +382,28 @@ function ResultCard({ result, onOpenPreview }: ResultCardProps) {
   const previewSrc = toImageSrc(result.preview_image_base64);
 
   return (
-    <Card className="border border-slate-200 bg-white ring-0">
+    <Card className="border border-border bg-card ring-0">
       <CardContent className="space-y-4">
         <div className="flex items-end justify-between gap-3">
           <div className="min-w-0">
-            <p className="text-sm text-slate-500">Skor</p>
-            <p className="font-mono text-6xl leading-none font-bold tracking-tight text-slate-900 tabular-nums">
+            <p className="text-sm text-muted-foreground">Skor</p>
+            <p className="font-mono text-6xl leading-none font-bold tracking-tight text-foreground tabular-nums">
               {formatScore(result.score)}
             </p>
           </div>
-          <p className="max-w-[50%] truncate text-right text-sm font-medium text-slate-700">
+          <p className="max-w-[50%] truncate text-right text-sm font-medium text-muted-foreground">
             {result.student_identifier}
           </p>
         </div>
 
         <div className="flex flex-wrap gap-2">
-          <Badge className="h-6 border border-emerald-200 bg-emerald-50 px-2.5 text-emerald-700">
+          <Badge className="h-6 border border-status-ok/30 bg-status-ok-bg px-2.5 text-status-ok">
             Benar <span className="font-mono tabular-nums">{result.correct_count}</span>
           </Badge>
-          <Badge className="h-6 border border-red-200 bg-red-50 px-2.5 text-red-700">
+          <Badge className="h-6 border border-status-bad/30 bg-status-bad-bg px-2.5 text-status-bad">
             Salah <span className="font-mono tabular-nums">{result.wrong_count}</span>
           </Badge>
-          <Badge className="h-6 border border-amber-200 bg-amber-50 px-2.5 text-amber-700">
+          <Badge className="h-6 border border-status-warn/30 bg-status-warn-bg px-2.5 text-status-warn">
             Ragu <span className="font-mono tabular-nums">{result.ambiguous_count}</span>
           </Badge>
         </div>
@@ -290,14 +413,14 @@ function ResultCard({ result, onOpenPreview }: ResultCardProps) {
             type="button"
             onClick={onOpenPreview}
             aria-label="Perbesar pratinjau foto hasil koreksi"
-            className={`group relative block w-full cursor-zoom-in overflow-hidden rounded-lg border border-slate-200 bg-slate-50 focus-visible:ring-3 focus-visible:ring-emerald-600/40 focus-visible:outline-none ${PRESS}`}
+            className={`group relative block w-full cursor-zoom-in overflow-hidden rounded-lg border border-border bg-background focus-visible:ring-3 focus-visible:ring-ring/40 focus-visible:outline-none ${PRESS}`}
           >
             <img
               src={previewSrc}
               alt={`Pratinjau koreksi LJK ${result.student_identifier}`}
               className="max-h-80 w-full object-contain"
             />
-            <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700">
+            <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 text-xs font-medium text-foreground">
               <Maximize2 className="size-3" aria-hidden="true" />
               Perbesar
             </span>

@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Check, Copy, Loader2 } from "lucide-react";
 import { toast } from "sonner";
+import { BrandLogo } from "@/components/layout/BrandLogo";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -100,16 +101,29 @@ export function TeacherWorkspaceGate({ open, onEnter }: TeacherWorkspaceGateProp
         onEscapeKeyDown={(event) => event.preventDefault()}
         onInteractOutside={(event) => event.preventDefault()}
         onPointerDownOutside={(event) => event.preventDefault()}
-        className="border border-slate-200 bg-white sm:max-w-md"
+        className="border border-border bg-card sm:max-w-md"
       >
-        <DialogHeader>
-          <DialogTitle className="text-base font-semibold text-slate-900">
-            Ruang Kerja Guru
-          </DialogTitle>
-          <DialogDescription>
-            Buat kode baru atau masukkan kode yang sudah Anda miliki untuk mulai
-            menggunakan aplikasi.
-          </DialogDescription>
+        <DialogHeader className="space-y-3">
+          <div className="flex items-center gap-2.5">
+            <BrandLogo className="size-9 shrink-0" />
+            <div className="min-w-0 text-left">
+              <p className="text-base font-bold tracking-tight text-foreground">
+                Ruang Koreksi
+              </p>
+              <p className="text-xs text-muted-foreground">
+                Koreksi lembar jawaban, lebih cepat
+              </p>
+            </div>
+          </div>
+          <div className="space-y-1">
+            <DialogTitle className="text-base font-semibold text-foreground">
+              Masuk ke Ruang Kerja Guru
+            </DialogTitle>
+            <DialogDescription>
+              Buat kode baru atau masukkan kode yang sudah Anda miliki untuk mulai
+              menggunakan Ruang Koreksi.
+            </DialogDescription>
+          </div>
         </DialogHeader>
 
         <Tabs
@@ -117,16 +131,16 @@ export function TeacherWorkspaceGate({ open, onEnter }: TeacherWorkspaceGateProp
           onValueChange={(value) => setTab(value === "join" ? "join" : "create")}
           className="gap-4"
         >
-          <TabsList className="grid w-full grid-cols-2 border border-slate-200 bg-slate-100 p-1 group-data-horizontal/tabs:h-10">
+          <TabsList className="grid w-full grid-cols-2 border border-border bg-secondary p-1 group-data-horizontal/tabs:h-10">
             <TabsTrigger
               value="create"
-              className="text-slate-600 data-active:bg-white data-active:text-slate-900"
+              className="text-muted-foreground data-active:bg-card data-active:text-foreground"
             >
               Buat Kode Baru
             </TabsTrigger>
             <TabsTrigger
               value="join"
-              className="text-slate-600 data-active:bg-white data-active:text-slate-900"
+              className="text-muted-foreground data-active:bg-card data-active:text-foreground"
             >
               Sudah Punya Kode
             </TabsTrigger>
@@ -135,14 +149,14 @@ export function TeacherWorkspaceGate({ open, onEnter }: TeacherWorkspaceGateProp
           <TabsContent value="create" className="space-y-4">
             {createdWorkspace ? (
               <div className="space-y-4">
-                <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-4 text-center">
-                  <p className="text-xs text-slate-500">
+                <div className="space-y-2 rounded-lg border border-border bg-background p-4 text-center">
+                  <p className="text-xs text-muted-foreground">
                     Kode ruang kerja untuk {createdWorkspace.name || "Anda"}
                   </p>
-                  <p className="font-mono text-3xl font-bold tracking-wider text-slate-900 tabular-nums">
+                  <p className="font-mono text-3xl font-bold tracking-wider text-foreground tabular-nums">
                     {createdWorkspace.code}
                   </p>
-                  <p className="text-xs text-slate-500">
+                  <p className="text-xs text-muted-foreground">
                     Simpan kode ini. Anda membutuhkannya untuk masuk dari perangkat lain.
                   </p>
                 </div>
@@ -150,7 +164,7 @@ export function TeacherWorkspaceGate({ open, onEnter }: TeacherWorkspaceGateProp
                   <Button
                     type="button"
                     variant="outline"
-                    className="h-10 w-full border-slate-200 bg-white sm:flex-1"
+                    className="h-10 w-full border-border bg-card sm:flex-1 hover:bg-secondary"
                     onClick={() => void handleCopy()}
                   >
                     {hasCopied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
@@ -158,10 +172,10 @@ export function TeacherWorkspaceGate({ open, onEnter }: TeacherWorkspaceGateProp
                   </Button>
                   <Button
                     type="button"
-                    className="h-10 w-full bg-emerald-600 text-white hover:bg-emerald-700 sm:flex-1"
+                    className="h-10 w-full bg-primary text-primary-foreground hover:bg-primary/90 sm:flex-1"
                     onClick={() => onEnter(createdWorkspace)}
                   >
-                    Mulai Gunakan Aplikasi
+                    Mulai Gunakan Ruang Koreksi
                   </Button>
                 </div>
               </div>
@@ -176,18 +190,18 @@ export function TeacherWorkspaceGate({ open, onEnter }: TeacherWorkspaceGateProp
                     placeholder="Contoh: Adel"
                     autoComplete="name"
                     maxLength={80}
-                    className="h-10"
+                    className="h-10 border-border bg-card"
                     disabled={isCreating}
                   />
                 </div>
                 {createError ? (
-                  <p role="alert" className="text-sm text-red-700">
+                  <p role="alert" className="text-sm text-status-bad">
                     {createError}
                   </p>
                 ) : null}
                 <Button
                   type="submit"
-                  className="h-10 w-full bg-emerald-600 text-white hover:bg-emerald-700"
+                  className="h-10 w-full bg-primary text-primary-foreground hover:bg-primary/90"
                   disabled={isCreating}
                 >
                   {isCreating ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}
@@ -205,23 +219,23 @@ export function TeacherWorkspaceGate({ open, onEnter }: TeacherWorkspaceGateProp
                   id="teacher-code"
                   value={codeInput}
                   onChange={(event) => setCodeInput(event.target.value.toUpperCase())}
-                  placeholder="ADEL-492A"
+                  placeholder="ADEL-CU73"
                   autoComplete="off"
                   autoCapitalize="characters"
                   spellCheck={false}
                   maxLength={32}
-                  className="h-10 font-mono tabular-nums"
+                  className="h-10 border-border bg-card font-mono tabular-nums"
                   disabled={isVerifying}
                 />
               </div>
               {joinError ? (
-                <p role="alert" className="text-sm text-red-700">
+                <p role="alert" className="text-sm text-status-bad">
                   {joinError}
                 </p>
               ) : null}
               <Button
                 type="submit"
-                className="h-10 w-full bg-emerald-600 text-white hover:bg-emerald-700"
+                className="h-10 w-full bg-primary text-primary-foreground hover:bg-primary/90"
                 disabled={isVerifying}
               >
                 {isVerifying ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}

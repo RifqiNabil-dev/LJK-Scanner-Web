@@ -27,6 +27,14 @@
     --color-destructive: var(--destructive);
     --color-accent-foreground: var(--accent-foreground);
     --color-accent: var(--accent);
+    --color-brand-accent: var(--brand-accent);
+    --color-text-tertiary: var(--text-tertiary);
+    --color-status-ok: var(--status-ok);
+    --color-status-ok-bg: var(--status-ok-bg);
+    --color-status-warn: var(--status-warn);
+    --color-status-warn-bg: var(--status-warn-bg);
+    --color-status-bad: var(--status-bad);
+    --color-status-bad-bg: var(--status-bad-bg);
     --color-muted-foreground: var(--muted-foreground);
     --color-muted: var(--muted);
     --color-secondary-foreground: var(--secondary-foreground);
@@ -49,83 +57,114 @@
 }
 
 :root {
-    /* Primitive tokens */
-    --primitive-slate-50: #f8fafc;
-    --primitive-slate-100: #f1f5f9;
-    --primitive-slate-200: #e2e8f0;
-    --primitive-slate-500: #64748b;
-    --primitive-slate-900: #0f172a;
-    --primitive-white: #ffffff;
-    --primitive-emerald-600: #059669;
-    --primitive-red-600: #dc2626;
+    color-scheme: light;
 
-    /* Semantic tokens */
-    --background: var(--primitive-slate-50);
-    --foreground: var(--primitive-slate-900);
-    --card: var(--primitive-white);
-    --card-foreground: var(--primitive-slate-900);
-    --popover: var(--primitive-white);
-    --popover-foreground: var(--primitive-slate-900);
-    --primary: var(--primitive-emerald-600);
-    --primary-foreground: var(--primitive-white);
-    --secondary: var(--primitive-slate-100);
-    --secondary-foreground: var(--primitive-slate-900);
-    --muted: var(--primitive-slate-100);
-    --muted-foreground: var(--primitive-slate-500);
-    --accent: var(--primitive-slate-100);
-    --accent-foreground: var(--primitive-slate-900);
-    --destructive: var(--primitive-red-600);
-    --border: var(--primitive-slate-200);
-    --input: var(--primitive-slate-200);
-    --ring: var(--primitive-emerald-600);
-    --chart-1: oklch(0.596 0.145 163.225);
-    --chart-2: oklch(0.556 0 0);
-    --chart-3: oklch(0.439 0 0);
-    --chart-4: oklch(0.371 0 0);
-    --chart-5: oklch(0.269 0 0);
+    /* Palet Pensil 2B — Mode Terang */
+    --bg: #F3F3F2;
+    --surface: #FFFFFF;
+    --surface2: #EAEAE8;
+    --border-token: #D6D6D3;
+    --primary-token: #24282D;
+    --on-primary: #FFFFFF;
+    --brand-accent: #D13B24;
+    --text: #16181B;
+    --text2: #4D5258;
+    --text-tertiary: #6A6F76;
+    --status-ok: #1F7A4A;
+    --status-ok-bg: #E2F2E8;
+    --status-warn: #8A5A00;
+    --status-warn-bg: #FBF0D5;
+    --status-bad: #B3261E;
+    --status-bad-bg: #FBE6E3;
+
+    /* Semantic tokens (shadcn / Tailwind) */
+    --background: var(--bg);
+    --foreground: var(--text);
+    --card: var(--surface);
+    --card-foreground: var(--text);
+    --popover: var(--surface);
+    --popover-foreground: var(--text);
+    --primary: var(--primary-token);
+    --primary-foreground: var(--on-primary);
+    --secondary: var(--surface2);
+    --secondary-foreground: var(--text);
+    --muted: var(--surface2);
+    --muted-foreground: var(--text2);
+    --accent: var(--surface2);
+    --accent-foreground: var(--text);
+    --destructive: var(--status-bad);
+    --border: var(--border-token);
+    --input: var(--border-token);
+    --ring: var(--brand-accent);
+    --chart-1: #24282D;
+    --chart-2: #D13B24;
+    --chart-3: #1F7A4A;
+    --chart-4: #8A5A00;
+    --chart-5: #6A6F76;
     --radius: 0.5rem;
-    --sidebar: var(--primitive-white);
-    --sidebar-foreground: var(--primitive-slate-900);
-    --sidebar-primary: var(--primitive-emerald-600);
-    --sidebar-primary-foreground: var(--primitive-white);
-    --sidebar-accent: var(--primitive-slate-100);
-    --sidebar-accent-foreground: var(--primitive-slate-900);
-    --sidebar-border: var(--primitive-slate-200);
-    --sidebar-ring: var(--primitive-emerald-600);
+    --sidebar: var(--surface);
+    --sidebar-foreground: var(--text);
+    --sidebar-primary: var(--primary-token);
+    --sidebar-primary-foreground: var(--on-primary);
+    --sidebar-accent: var(--surface2);
+    --sidebar-accent-foreground: var(--text);
+    --sidebar-border: var(--border-token);
+    --sidebar-ring: var(--brand-accent);
 }
 
 .dark {
-    --background: oklch(0.145 0 0);
-    --foreground: oklch(0.985 0 0);
-    --card: oklch(0.205 0 0);
-    --card-foreground: oklch(0.985 0 0);
-    --popover: oklch(0.205 0 0);
-    --popover-foreground: oklch(0.985 0 0);
-    --primary: oklch(0.696 0.17 162.48);
-    --primary-foreground: oklch(0.145 0 0);
-    --secondary: oklch(0.269 0 0);
-    --secondary-foreground: oklch(0.985 0 0);
-    --muted: oklch(0.269 0 0);
-    --muted-foreground: oklch(0.708 0 0);
-    --accent: oklch(0.269 0 0);
-    --accent-foreground: oklch(0.985 0 0);
-    --destructive: oklch(0.704 0.191 22.216);
-    --border: oklch(1 0 0 / 10%);
-    --input: oklch(1 0 0 / 15%);
-    --ring: oklch(0.696 0.17 162.48);
-    --chart-1: oklch(0.696 0.17 162.48);
-    --chart-2: oklch(0.556 0 0);
-    --chart-3: oklch(0.439 0 0);
-    --chart-4: oklch(0.371 0 0);
-    --chart-5: oklch(0.269 0 0);
-    --sidebar: oklch(0.205 0 0);
-    --sidebar-foreground: oklch(0.985 0 0);
-    --sidebar-primary: oklch(0.696 0.17 162.48);
-    --sidebar-primary-foreground: oklch(0.145 0 0);
-    --sidebar-accent: oklch(0.269 0 0);
-    --sidebar-accent-foreground: oklch(0.985 0 0);
-    --sidebar-border: oklch(1 0 0 / 10%);
-    --sidebar-ring: oklch(0.556 0 0);
+    color-scheme: dark;
+
+    /* Palet Pensil 2B — Mode Gelap */
+    --bg: #0F1113;
+    --surface: #171A1D;
+    --surface2: #1F2327;
+    --border-token: #2E3338;
+    --primary-token: #ECEDEE;
+    --on-primary: #15171A;
+    --brand-accent: #FF6A47;
+    --text: #F0F1F2;
+    --text2: #B0B5BB;
+    --text-tertiary: #8E949B;
+    --status-ok: #66CC93;
+    --status-ok-bg: #12301F;
+    --status-warn: #E8B84A;
+    --status-warn-bg: #33290F;
+    --status-bad: #FF8C85;
+    --status-bad-bg: #3A1613;
+
+    /* Semantic tokens (shadcn / Tailwind) */
+    --background: var(--bg);
+    --foreground: var(--text);
+    --card: var(--surface);
+    --card-foreground: var(--text);
+    --popover: var(--surface);
+    --popover-foreground: var(--text);
+    --primary: var(--primary-token);
+    --primary-foreground: var(--on-primary);
+    --secondary: var(--surface2);
+    --secondary-foreground: var(--text);
+    --muted: var(--surface2);
+    --muted-foreground: var(--text2);
+    --accent: var(--surface2);
+    --accent-foreground: var(--text);
+    --destructive: var(--status-bad);
+    --border: var(--border-token);
+    --input: var(--border-token);
+    --ring: var(--brand-accent);
+    --chart-1: #ECEDEE;
+    --chart-2: #FF6A47;
+    --chart-3: #66CC93;
+    --chart-4: #E8B84A;
+    --chart-5: #8E949B;
+    --sidebar: var(--surface);
+    --sidebar-foreground: var(--text);
+    --sidebar-primary: var(--primary-token);
+    --sidebar-primary-foreground: var(--on-primary);
+    --sidebar-accent: var(--surface2);
+    --sidebar-accent-foreground: var(--text);
+    --sidebar-border: var(--border-token);
+    --sidebar-ring: var(--brand-accent);
 }
 
 @layer base {
@@ -133,7 +172,7 @@
     @apply border-border outline-ring/50;
   }
   body {
-    @apply bg-background text-foreground antialiased selection:bg-emerald-100 selection:text-emerald-950;
+    @apply bg-background text-foreground antialiased selection:bg-brand-accent/20 selection:text-foreground;
   }
   html {
     @apply font-sans;

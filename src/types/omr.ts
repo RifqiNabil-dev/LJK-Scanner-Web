@@ -1,20 +1,49 @@
 export type ExamId = string | number;
 
+export type ExamType = "omr" | "ai_vision";
+
 export type AnswerOption = "A" | "B" | "C" | "D" | "E";
 
 export type AnswerKey = Record<string, string>;
 
 export type QuestionStatus = "correct" | "wrong" | "ambiguous" | "blank";
 
+export type QuestionKind =
+  | "pg"
+  | "pg_kompleks"
+  | "isian"
+  | "menjodohkan"
+  | "uraian";
+
+export type AiGradedStatus =
+  | "CORRECT"
+  | "PARTIAL"
+  | "WRONG"
+  | "BLANK"
+  | "AMBIGUOUS";
+
 export interface Workspace {
   code: string;
   name: string;
+}
+
+export interface RubricItem {
+  number: string;
+  section: QuestionKind;
+  expected_answer: string;
+  max_points: number;
+}
+
+export interface ExtractedKeyResponse {
+  detected_subject: string;
+  items: RubricItem[];
 }
 
 export interface Exam {
   id: ExamId;
   title: string;
   class_name: string;
+  exam_type?: ExamType;
   created_at: string;
   answer_key?: AnswerKey;
 }
@@ -22,7 +51,9 @@ export interface Exam {
 export interface CreateExamPayload {
   title: string;
   class_name: string;
-  answer_key: AnswerKey;
+  exam_type?: ExamType;
+  answer_key?: AnswerKey;
+  rubric?: RubricItem[];
 }
 
 export interface QuestionDetail {
@@ -43,6 +74,48 @@ export interface ScanResult {
   ambiguous_count: number;
   details: QuestionDetail[] | Record<string, QuestionDetail>;
   preview_image_base64: string;
+}
+
+export interface AiGradedItem {
+  number: string;
+  section: QuestionKind;
+  expected_answer: string;
+  student_answer: string;
+  points_awarded: number;
+  max_points: number;
+  status: AiGradedStatus;
+  reason: string;
+}
+
+export interface AiScanDraft {
+  exam_id: ExamId;
+  detected_student_name: string;
+  detected_student_number: string;
+  student_identifier: string;
+  score: number;
+  total_points: number;
+  max_total_points: number;
+  correct_count: number;
+  wrong_count: number;
+  ambiguous_count: number;
+  items: AiGradedItem[];
+  preview_image_base64: string;
+}
+
+export interface ConfirmAiResultPayload {
+  student_identifier: string;
+  items: AiGradedItem[];
+}
+
+export interface ConfirmedAiResult {
+  result_id: string | number;
+  student_identifier: string;
+  score: number;
+  total_points: number;
+  max_total_points: number;
+  correct_count: number;
+  wrong_count: number;
+  ambiguous_count: number;
 }
 
 export interface ExamResultSummary {

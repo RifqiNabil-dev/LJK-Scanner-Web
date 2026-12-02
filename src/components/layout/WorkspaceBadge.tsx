@@ -43,17 +43,17 @@ export function WorkspaceBadge({
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs font-semibold whitespace-nowrap text-slate-900 tabular-nums transition-colors hover:bg-slate-50 focus-visible:ring-3 focus-visible:ring-emerald-600/40 focus-visible:outline-none"
+        className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 font-mono text-xs font-semibold whitespace-nowrap text-foreground tabular-nums transition-colors hover:bg-secondary focus-visible:ring-3 focus-visible:ring-ring/40 focus-visible:outline-none"
         aria-label={`Kode ruang kerja aktif ${teacherCode}`}
       >
-        <KeyRound className="size-3.5 text-emerald-600" aria-hidden="true" />
+        <KeyRound className="size-3.5 text-brand-accent" aria-hidden="true" />
         {teacherCode}
       </button>
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="border border-slate-200 bg-white sm:max-w-sm">
+        <DialogContent className="border border-border bg-card sm:max-w-sm">
           <DialogHeader>
-            <DialogTitle className="text-base font-semibold text-slate-900">
+            <DialogTitle className="text-base font-semibold text-foreground">
               Ruang Kerja Aktif
             </DialogTitle>
             <DialogDescription>
@@ -61,8 +61,8 @@ export function WorkspaceBadge({
             </DialogDescription>
           </DialogHeader>
 
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-center">
-            <p className="font-mono text-2xl font-bold tracking-wider text-slate-900 tabular-nums">
+          <div className="rounded-lg border border-border bg-background p-4 text-center">
+            <p className="font-mono text-2xl font-bold tracking-wider text-foreground tabular-nums">
               {teacherCode}
             </p>
           </div>
@@ -71,7 +71,7 @@ export function WorkspaceBadge({
             <Button
               type="button"
               variant="outline"
-              className="h-10 w-full border-slate-200 bg-white sm:flex-1"
+              className="h-10 w-full border-border bg-card hover:bg-secondary sm:flex-1"
               onClick={() => void handleCopy()}
             >
               <Copy aria-hidden="true" />
@@ -80,7 +80,7 @@ export function WorkspaceBadge({
             <Button
               type="button"
               variant="outline"
-              className="h-10 w-full border-slate-200 bg-white text-red-700 hover:bg-red-50 sm:flex-1"
+              className="h-10 w-full border-border bg-card text-status-bad hover:bg-status-bad-bg sm:flex-1"
               onClick={handleSwitch}
             >
               <LogOut aria-hidden="true" />

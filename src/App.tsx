@@ -157,7 +157,7 @@ export function App() {
   };
 
   return (
-    <div className="flex min-h-dvh flex-col bg-slate-50 text-slate-900">
+    <div className="flex min-h-dvh flex-col bg-background text-foreground">
       <AppHeader
         exams={exams}
         selectedExamId={selectedExamId}
@@ -174,11 +174,11 @@ export function App() {
         {apiError ? (
           <div
             role="alert"
-            className="mb-5 flex flex-col justify-between gap-3 rounded-lg border border-red-200 bg-red-50/70 p-4 text-red-900 sm:flex-row sm:items-center"
+            className="mb-5 flex flex-col justify-between gap-3 rounded-lg border border-status-bad/30 bg-status-bad-bg p-4 text-status-bad sm:flex-row sm:items-center"
           >
             <div className="flex items-start gap-3">
               <AlertTriangle
-                className="mt-0.5 size-4 shrink-0 text-red-600"
+                className="mt-0.5 size-4 shrink-0 text-status-bad"
                 aria-hidden="true"
               />
               <div className="space-y-1">
@@ -187,7 +187,7 @@ export function App() {
                     ? "Server Tidak Terjangkau"
                     : "Gagal Memuat Data Ujian"}
                 </p>
-                <p className="text-sm text-red-800">{apiError.message}</p>
+                <p className="text-sm opacity-90">{apiError.message}</p>
               </div>
             </div>
 
@@ -195,7 +195,7 @@ export function App() {
               type="button"
               variant="outline"
               size="sm"
-              className="shrink-0 self-start border-red-200 bg-white text-red-800 hover:bg-red-50 sm:self-center"
+              className="shrink-0 self-start border-status-bad/30 bg-card text-status-bad hover:bg-status-bad-bg sm:self-center"
               onClick={() => void handleRefreshExams()}
               disabled={isLoadingExams}
             >
@@ -209,24 +209,24 @@ export function App() {
           onValueChange={handleTabChange}
           className="w-full space-y-5"
         >
-          <TabsList className="grid w-full grid-cols-3 border border-slate-200 bg-slate-100 p-1 group-data-horizontal/tabs:h-11 sm:inline-flex sm:w-fit sm:group-data-horizontal/tabs:h-10">
+          <TabsList className="grid w-full grid-cols-3 border border-border bg-secondary p-1 group-data-horizontal/tabs:h-11 sm:inline-flex sm:w-fit sm:group-data-horizontal/tabs:h-10">
             <TabsTrigger
               value="scan"
-              className="gap-1.5 px-3 text-slate-600 data-active:bg-white data-active:text-slate-900"
+              className="gap-1.5 px-3 text-muted-foreground data-active:bg-card data-active:text-foreground"
             >
               <Camera className="size-4" aria-hidden="true" />
               <span>Scan LJK</span>
             </TabsTrigger>
             <TabsTrigger
               value="create"
-              className="gap-1.5 px-3 text-slate-600 data-active:bg-white data-active:text-slate-900"
+              className="gap-1.5 px-3 text-muted-foreground data-active:bg-card data-active:text-foreground"
             >
               <FilePlus2 className="size-4" aria-hidden="true" />
               <span>Buat Ujian</span>
             </TabsTrigger>
             <TabsTrigger
               value="results"
-              className="gap-1.5 px-3 text-slate-600 data-active:bg-white data-active:text-slate-900"
+              className="gap-1.5 px-3 text-muted-foreground data-active:bg-card data-active:text-foreground"
             >
               <TableProperties className="size-4" aria-hidden="true" />
               <span>Rekap Nilai</span>
@@ -251,7 +251,7 @@ export function App() {
         </Tabs>
       </main>
 
-      <Toaster theme="light" position="top-right" />
+      <Toaster position="top-right" />
       {workspace === null ? (
         <TeacherWorkspaceGate open onEnter={handleEnterWorkspace} />
       ) : null}

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -5,14 +6,22 @@ import json
 import logging
 import os
 import secrets
-from typing import Dict
+from typing import Dict, List, Literal
 import uuid
 
 import cv2
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.ai_grader import (
+    AiGradedItem,
+    RubricItem,
+    extract_answer_key_from_image,
+    grade_sheet_with_ai,
+    is_ai_enabled,
+    summarize_ai_grades,
+)
 from app.database import BASE_DIR, get_db, init_db, is_turso_enabled
 from app.feature_align import align_to_template
 from app.image_loader import load_image_from_bytes
@@ -57,6 +66,9 @@ ALLOWED_UPLOAD_CONTENT_TYPES = {
 }
 VALID_OPTIONS = {"A", "B", "C", "D", "E"}
 MAX_QUESTIONS = 200
+MAX_AI_RUBRIC_ITEMS = 100
+
+ExamType = Literal["omr", "ai_vision"]
 
 
 @asynccontextmanager
@@ -65,8 +77,9 @@ async def lifespan(_app: FastAPI):
     if SAVE_SCAN_IMAGES:
         SCANS_DIR.mkdir(parents=True, exist_ok=True)
     logger.info(
-        "LJK OMR Engine dimulai (database=%s, save_scan_images=%s)",
+        "LJK OMR Engine dimulai (database=%s, ai_ready=%s, save_scan_images=%s)",
         "turso" if is_turso_enabled() else "sqlite",
+        is_ai_enabled(),
         SAVE_SCAN_IMAGES,
     )
     yield
@@ -74,7 +87,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="LJK OMR Engine",
-    version="1.2.0",
+    version="1.3.0",
     lifespan=lifespan,
     docs_url=None if IS_PROD else "/docs",
     redoc_url=None if IS_PROD else "/redoc",
@@ -92,7 +105,9 @@ app.add_middleware(
 class ExamCreate(BaseModel):
     title: str = Field(..., min_length=1, max_length=120)
     class_name: str = Field(..., min_length=1, max_length=60)
-    answer_key: Dict[str, str] = Field(..., min_length=1)
+    exam_type: ExamType = "omr"
+    answer_key: Dict[str, str] = Field(default_factory=dict)
+    rubric: List[RubricItem] = Field(default_factory=list)
 
     @field_validator("title", "class_name")
     @classmethod
@@ -102,20 +117,39 @@ class ExamCreate(BaseModel):
             raise ValueError("Kolom tidak boleh kosong.")
         return cleaned
 
-    @field_validator("answer_key")
-    @classmethod
-    def validate_answer_key(cls, value: Dict[str, str]) -> Dict[str, str]:
-        if len(value) > MAX_QUESTIONS:
-            raise ValueError(f"Maksimal {MAX_QUESTIONS} soal per ujian.")
-        cleaned: Dict[str, str] = {}
-        for q_num, opt in value.items():
-            if not q_num.isdigit() or not (1 <= int(q_num) <= MAX_QUESTIONS):
-                raise ValueError(f"Nomor soal tidak valid: {q_num}")
-            upper_opt = opt.strip().upper()
-            if upper_opt not in VALID_OPTIONS:
-                raise ValueError(f"Opsi jawaban tidak valid pada soal {q_num}.")
-            cleaned[q_num] = upper_opt
-        return cleaned
+    @model_validator(mode="after")
+    def validate_by_exam_type(self) -> "ExamCreate":
+        if self.exam_type == "omr":
+            if not self.answer_key:
+                raise ValueError("Kunci jawaban wajib diisi untuk ujian OMR.")
+            if len(self.answer_key) > MAX_QUESTIONS:
+                raise ValueError(f"Maksimal {MAX_QUESTIONS} soal per ujian.")
+            cleaned: Dict[str, str] = {}
+            for q_num, opt in self.answer_key.items():
+                if not q_num.isdigit() or not (1 <= int(q_num) <= MAX_QUESTIONS):
+                    raise ValueError(f"Nomor soal tidak valid: {q_num}")
+                upper_opt = opt.strip().upper()
+                if upper_opt not in VALID_OPTIONS:
+                    raise ValueError(f"Opsi jawaban tidak valid pada soal {q_num}.")
+                cleaned[q_num] = upper_opt
+            self.answer_key = cleaned
+            self.rubric = []
+        else:
+            if not self.rubric:
+                raise ValueError(
+                    "Rubrik kunci jawaban wajib diisi untuk ujian Lembar Asesmen AI."
+                )
+            if len(self.rubric) > MAX_AI_RUBRIC_ITEMS:
+                raise ValueError(
+                    f"Maksimal {MAX_AI_RUBRIC_ITEMS} soal per lembar asesmen AI."
+                )
+            seen = set()
+            for item in self.rubric:
+                if item.number in seen:
+                    raise ValueError(f"Nomor soal duplikat pada rubrik: {item.number}")
+                seen.add(item.number)
+            self.answer_key = {}
+        return self
 
 
 class WorkspaceCreate(BaseModel):
@@ -127,6 +161,19 @@ class WorkspaceCreate(BaseModel):
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("Nama guru wajib diisi.")
+        return cleaned
+
+
+class ConfirmAiResultPayload(BaseModel):
+    student_identifier: str = Field(..., min_length=1, max_length=120)
+    items: List[AiGradedItem] = Field(..., min_length=1, max_length=MAX_AI_RUBRIC_ITEMS)
+
+    @field_validator("student_identifier")
+    @classmethod
+    def clean_student_identifier(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Nama atau identitas siswa wajib diisi.")
         return cleaned
 
 
@@ -181,11 +228,35 @@ async def read_limited_upload(
     return b"".join(chunks)
 
 
+def encode_upright_jpeg(file_bytes: bytes, quality: int = 95) -> bytes:
+    photo_bgr = load_image_from_bytes(file_bytes)
+    ok, buf = cv2.imencode(".jpg", photo_bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise RuntimeError("Gagal mengonversi gambar ke format JPEG.")
+    return buf.tobytes()
+
+
+def encode_ai_and_preview_jpeg(
+    file_bytes: bytes, ai_quality: int = 95, preview_quality: int = 75
+) -> tuple[bytes, bytes]:
+    photo_bgr = load_image_from_bytes(file_bytes)
+    ok_ai, ai_buf = cv2.imencode(".jpg", photo_bgr, [cv2.IMWRITE_JPEG_QUALITY, ai_quality])
+    if not ok_ai:
+        raise RuntimeError("Gagal mengonversi gambar ke format JPEG.")
+    ok_prev, prev_buf = cv2.imencode(
+        ".jpg", photo_bgr, [cv2.IMWRITE_JPEG_QUALITY, preview_quality]
+    )
+    ai_bytes = ai_buf.tobytes()
+    preview_bytes = prev_buf.tobytes() if ok_prev else ai_bytes
+    return ai_bytes, preview_bytes
+
+
 @app.get("/")
 def health_check():
     return {
         "status": "online",
         "ready": TEMPLATE_IMG_PATH.exists() and CONFIG_PATH.exists(),
+        "ai_ready": is_ai_enabled(),
     }
 
 
@@ -246,6 +317,41 @@ def verify_workspace(code: str):
 
 
 @app.post(
+    "/ai/extract-key",
+    dependencies=[Depends(limit_requests("ai_extract_key", max_requests=10, window_seconds=60))],
+)
+async def ai_extract_key(
+    file: UploadFile = File(...),
+    _teacher_code: str = Depends(require_workspace),
+):
+    if not is_ai_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="Layanan koreksi AI belum dikonfigurasi di server.",
+        )
+
+    file_bytes = await read_limited_upload(file)
+    try:
+        jpeg_bytes = await asyncio.to_thread(encode_upright_jpeg, file_bytes)
+        extracted = await asyncio.to_thread(extract_answer_key_from_image, jpeg_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Kesalahan saat mengekstrak kunci jawaban dengan AI")
+        if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+            raise HTTPException(
+                status_code=429,
+                detail="Kuota AI sementara penuh. Tunggu 1 menit lalu coba lagi.",
+            ) from exc
+        raise HTTPException(
+            status_code=500,
+            detail="Gagal mengekstrak kunci jawaban dari foto. Pastikan tulisan terlihat jelas lalu coba lagi.",
+        ) from exc
+
+    return extracted.model_dump()
+
+
+@app.post(
     "/exams",
     dependencies=[Depends(limit_requests("create_exam", max_requests=20, window_seconds=60))],
 )
@@ -253,22 +359,36 @@ def create_exam(
     exam: ExamCreate,
     teacher_code: str = Depends(require_workspace),
 ):
+    rubric_payload = (
+        json.dumps([item.model_dump() for item in exam.rubric], ensure_ascii=False)
+        if exam.exam_type == "ai_vision"
+        else None
+    )
+
     with get_db() as db:
         inserted = db.fetch_one(
             """
-            INSERT INTO exams (teacher_code, title, class_name, answer_key)
-            VALUES (?, ?, ?, ?)
-            RETURNING id
+            INSERT INTO exams (teacher_code, title, class_name, exam_type, answer_key, rubric_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            RETURNING id, created_at
             """,
-            (teacher_code, exam.title, exam.class_name, json.dumps(exam.answer_key)),
+            (
+                teacher_code,
+                exam.title,
+                exam.class_name,
+                exam.exam_type,
+                json.dumps(exam.answer_key),
+                rubric_payload,
+            ),
         )
         db.commit()
 
-    exam_id = inserted["id"] if inserted else None
     return {
-        "id": exam_id,
+        "id": inserted["id"] if inserted else None,
         "title": exam.title,
         "class_name": exam.class_name,
+        "exam_type": exam.exam_type,
+        "created_at": inserted["created_at"] if inserted else datetime.now().isoformat(),
         "message": "Ujian berhasil dibuat",
     }
 
@@ -277,7 +397,12 @@ def create_exam(
 def list_exams(teacher_code: str = Depends(require_workspace)):
     with get_db() as db:
         return db.fetch_all(
-            "SELECT id, title, class_name, created_at FROM exams WHERE teacher_code = ? ORDER BY id DESC",
+            """
+            SELECT id, title, class_name, COALESCE(exam_type, 'omr') AS exam_type, created_at
+            FROM exams
+            WHERE teacher_code = ?
+            ORDER BY id DESC
+            """,
             (teacher_code,),
         )
 
@@ -308,6 +433,12 @@ async def scan_ljk(
 
     if not exam:
         raise HTTPException(status_code=404, detail="Ujian tidak ditemukan.")
+
+    if (exam.get("exam_type") or "omr") != "omr":
+        raise HTTPException(
+            status_code=400,
+            detail="Ujian ini menggunakan mode Lembar Asesmen AI, bukan OMR bulatan.",
+        )
 
     file_bytes = await read_limited_upload(file)
 
@@ -385,6 +516,150 @@ async def scan_ljk(
         "ambiguous_count": graded["ambiguous_count"],
         "details": graded["details"],
         "preview_image_base64": f"data:image/jpeg;base64,{preview_b64}",
+    }
+
+
+@app.post(
+    "/scan-ai/{exam_id}",
+    dependencies=[Depends(limit_requests("scan_ai", max_requests=20, window_seconds=60))],
+)
+async def scan_ai_sheet(
+    exam_id: int,
+    student_identifier: str = Form(""),
+    file: UploadFile = File(...),
+    teacher_code: str = Depends(require_workspace),
+):
+    if not is_ai_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="Layanan koreksi AI belum dikonfigurasi di server.",
+        )
+
+    with get_db() as db:
+        exam = db.fetch_one(
+            "SELECT * FROM exams WHERE id = ? AND teacher_code = ?",
+            (exam_id, teacher_code),
+        )
+
+    if not exam:
+        raise HTTPException(status_code=404, detail="Ujian tidak ditemukan.")
+
+    if (exam.get("exam_type") or "omr") != "ai_vision":
+        raise HTTPException(
+            status_code=400,
+            detail="Ujian ini menggunakan mode LJK Bulatan (OMR), bukan Lembar Asesmen AI.",
+        )
+
+    raw_rubric = json.loads(exam.get("rubric_json") or "[]")
+    rubric = [RubricItem.model_validate(item) for item in raw_rubric]
+    if not rubric:
+        raise HTTPException(
+            status_code=422, detail="Rubrik kunci jawaban ujian ini kosong."
+        )
+
+    file_bytes = await read_limited_upload(file)
+    try:
+        ai_jpeg_bytes, preview_jpeg_bytes = await asyncio.to_thread(
+            encode_ai_and_preview_jpeg, file_bytes
+        )
+        draft = await asyncio.to_thread(grade_sheet_with_ai, ai_jpeg_bytes, rubric)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Kesalahan koreksi AI (exam_id=%s)", exam_id)
+        if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+            raise HTTPException(
+                status_code=429,
+                detail="Kuota AI sementara penuh. Tunggu 1 menit lalu coba lagi.",
+            ) from exc
+        raise HTTPException(
+            status_code=500,
+            detail="Gagal mengoreksi lembar jawaban dengan AI. Coba foto ulang dengan pencahayaan jelas.",
+        ) from exc
+
+    rubric_lookup = {item.number: item for item in rubric}
+    summary = summarize_ai_grades(draft.items, rubric_lookup)
+
+    manual_name = student_identifier.strip()[:120]
+    detected_name = draft.detected_student_name.strip()[:120]
+    detected_number = draft.detected_student_number.strip()[:40]
+    if manual_name:
+        resolved_student = manual_name
+    elif detected_number and detected_name:
+        resolved_student = f"{detected_number} - {detected_name}"[:120]
+    else:
+        resolved_student = detected_name or detected_number or "Tanpa Nama"
+
+    preview_b64 = base64.b64encode(preview_jpeg_bytes).decode("utf-8")
+
+    return {
+        "exam_id": exam_id,
+        "detected_student_name": detected_name,
+        "detected_student_number": detected_number,
+        "student_identifier": resolved_student,
+        "score": summary["score"],
+        "total_points": summary["total_points"],
+        "max_total_points": summary["max_total_points"],
+        "correct_count": summary["correct_count"],
+        "wrong_count": summary["wrong_count"],
+        "ambiguous_count": summary["ambiguous_count"],
+        "items": summary["items"],
+        "preview_image_base64": f"data:image/jpeg;base64,{preview_b64}",
+    }
+
+
+@app.post(
+    "/results/{exam_id}/confirm",
+    dependencies=[Depends(limit_requests("confirm_result", max_requests=40, window_seconds=60))],
+)
+def confirm_ai_result(
+    exam_id: int,
+    payload: ConfirmAiResultPayload,
+    teacher_code: str = Depends(require_workspace),
+):
+    with get_db() as db:
+        exam = db.fetch_one(
+            "SELECT * FROM exams WHERE id = ? AND teacher_code = ?",
+            (exam_id, teacher_code),
+        )
+        if not exam:
+            raise HTTPException(status_code=404, detail="Ujian tidak ditemukan.")
+
+        raw_rubric = json.loads(exam.get("rubric_json") or "[]")
+        rubric_lookup = {
+            item["number"]: RubricItem.model_validate(item) for item in raw_rubric
+        }
+        summary = summarize_ai_grades(payload.items, rubric_lookup or None)
+
+        inserted = db.fetch_one(
+            """
+            INSERT INTO scan_results
+            (exam_id, student_identifier, score, correct_count, wrong_count, ambiguous_count, answers_json, image_path)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
+            """,
+            (
+                exam_id,
+                payload.student_identifier,
+                summary["score"],
+                summary["correct_count"],
+                summary["wrong_count"],
+                summary["ambiguous_count"],
+                json.dumps(summary["items"], ensure_ascii=False),
+                "",
+            ),
+        )
+        db.commit()
+
+    return {
+        "result_id": inserted["id"] if inserted else None,
+        "student_identifier": payload.student_identifier,
+        "score": summary["score"],
+        "total_points": summary["total_points"],
+        "max_total_points": summary["max_total_points"],
+        "correct_count": summary["correct_count"],
+        "wrong_count": summary["wrong_count"],
+        "ambiguous_count": summary["ambiguous_count"],
     }
 
 

@@ -94,10 +94,23 @@ def init_db() -> None:
                 teacher_code TEXT NOT NULL DEFAULT 'DEFAULT',
                 title TEXT NOT NULL,
                 class_name TEXT NOT NULL,
+                exam_type TEXT NOT NULL DEFAULT 'omr',
                 answer_key TEXT NOT NULL,
+                rubric_json TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
+        # Migrasi kolom aman untuk database lama (Turso / SQLite)
+        existing_cols = {
+            row["name"] for row in db.fetch_all("PRAGMA table_info(exams)")
+        }
+        if "exam_type" not in existing_cols:
+            db.execute(
+                "ALTER TABLE exams ADD COLUMN exam_type TEXT NOT NULL DEFAULT 'omr'"
+            )
+        if "rubric_json" not in existing_cols:
+            db.execute("ALTER TABLE exams ADD COLUMN rubric_json TEXT")
 
         db.execute("""
             CREATE TABLE IF NOT EXISTS scan_results (

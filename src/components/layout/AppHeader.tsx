@@ -1,6 +1,8 @@
-import { RefreshCw, ScanLine } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { RefreshCw } from "lucide-react";
+import { BrandLogo } from "@/components/layout/BrandLogo";
+import { ThemeToggle } from "@/components/layout/ThemeToggle";
 import { WorkspaceBadge } from "@/components/layout/WorkspaceBadge";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -49,19 +51,17 @@ export function AppHeader({
       : "Pilih sesi ujian aktif";
 
   return (
-    <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
+    <header className="sticky top-0 z-30 border-b border-border bg-card">
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-6">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex size-8 shrink-0 items-center justify-center rounded-md bg-emerald-600 text-white">
-              <ScanLine className="size-4" aria-hidden="true" />
-            </div>
+            <BrandLogo className="size-8 shrink-0" />
             <div className="min-w-0">
-              <h1 className="truncate text-base font-semibold tracking-tight text-slate-900">
-                LJK Scanner Web
+              <h1 className="truncate text-base font-bold tracking-tight text-foreground">
+                Ruang Koreksi
               </h1>
-              <p className="hidden text-xs text-slate-500 sm:block">
-                Koreksi Lembar Jawaban Komputer
+              <p className="hidden text-xs text-muted-foreground sm:block">
+                Koreksi lembar jawaban, lebih cepat
               </p>
             </div>
           </div>
@@ -75,6 +75,7 @@ export function AppHeader({
               />
             ) : null}
             {workspaceBadge}
+            <ThemeToggle />
           </div>
         </div>
 
@@ -96,7 +97,7 @@ export function AppHeader({
             >
               <SelectTrigger
                 aria-label="Pilih sesi ujian aktif"
-                className="w-full border-slate-200 bg-white text-slate-900 data-[size=default]:h-9 sm:w-64"
+                className="w-full border-border bg-card text-foreground data-[size=default]:h-9 sm:w-64"
               >
                 <SelectValue placeholder={selectPlaceholder} />
               </SelectTrigger>
@@ -104,9 +105,14 @@ export function AppHeader({
                 {exams.map((exam) => (
                   <SelectItem key={String(exam.id)} value={String(exam.id)}>
                     <span className="truncate font-medium">{exam.title}</span>
-                    <span className="ml-1.5 text-xs text-slate-500">
+                    <span className="ml-1.5 text-xs text-muted-foreground">
                       ({exam.class_name})
                     </span>
+                    {exam.exam_type === "ai_vision" ? (
+                      <span className="ml-1.5 rounded border border-brand-accent/40 bg-brand-accent/10 px-1 py-0.5 font-mono text-[10px] font-semibold text-brand-accent">
+                        Auto
+                      </span>
+                    ) : null}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -116,7 +122,7 @@ export function AppHeader({
               type="button"
               variant="outline"
               size="icon"
-              className="size-9 shrink-0 border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+              className="size-9 shrink-0 border-border bg-card text-muted-foreground hover:bg-secondary hover:text-foreground"
               onClick={onRefreshExams}
               disabled={isLoadingExams}
               aria-label="Muat ulang daftar ujian"
@@ -127,6 +133,10 @@ export function AppHeader({
                 aria-hidden="true"
               />
             </Button>
+
+            <div className="hidden sm:block">
+              <ThemeToggle />
+            </div>
           </div>
         </div>
       </div>
@@ -149,7 +159,7 @@ function ConnectionStatusBadge({
     return (
       <Badge
         variant="outline"
-        className="border-slate-200 bg-slate-50 text-slate-600"
+        className="border-border bg-secondary text-muted-foreground"
       >
         Menghubungkan...
       </Badge>
@@ -160,7 +170,7 @@ function ConnectionStatusBadge({
     return (
       <Badge
         variant="destructive"
-        className="border border-red-200 bg-red-50 text-red-700"
+        className="border border-status-bad/30 bg-status-bad-bg text-status-bad"
       >
         Server Offline
       </Badge>
@@ -170,7 +180,7 @@ function ConnectionStatusBadge({
   return (
     <Badge
       variant="outline"
-      className="border-emerald-200 bg-emerald-50 text-emerald-700"
+      className="border-status-ok/30 bg-status-ok-bg text-status-ok"
     >
       <span className="font-mono tabular-nums">{examCount}</span> Sesi
     </Badge>

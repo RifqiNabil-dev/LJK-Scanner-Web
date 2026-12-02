@@ -7,3 +7,4 @@ numpy>=1.26.0
 Pillow>=10.4.0
 pillow-heif>=0.18.0
 libsql>=0.1.5
+google-genai>=1.0.0

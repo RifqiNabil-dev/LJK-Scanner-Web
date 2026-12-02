@@ -1,14 +1,18 @@
 import { getTeacherCode } from "@/lib/workspace";
 import type {
+  AiScanDraft,
+  ConfirmAiResultPayload,
+  ConfirmedAiResult,
   CreateExamPayload,
   Exam,
   ExamId,
   ExamResultSummary,
+  ExtractedKeyResponse,
   ScanResult,
   Workspace,
 } from "@/types/omr";
 
-const TEACHER_SCOPED_PREFIXES = ["/exams", "/scan", "/results"];
+const TEACHER_SCOPED_PREFIXES = ["/exams", "/scan", "/scan-ai", "/results", "/ai"];
 
 function isTeacherScoped(path: string): boolean {
   return TEACHER_SCOPED_PREFIXES.some(
@@ -18,6 +22,7 @@ function isTeacherScoped(path: string): boolean {
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const SCAN_TIMEOUT_MS = 60_000;
+const AI_TIMEOUT_MS = 90_000;
 const UNREACHABLE_HTTP_STATUSES = new Set([502, 503, 504, 521, 522, 523, 524]);
 
 export type ApiErrorCode =
@@ -286,6 +291,60 @@ export async function scanSheet(
     signal,
     timeoutMs: SCAN_TIMEOUT_MS,
   });
+}
+
+export async function extractAnswerKeyFromPhoto(
+  file: File,
+  signal?: AbortSignal
+): Promise<ExtractedKeyResponse> {
+  const formData = new FormData();
+  formData.append("file", file);
+
+  return requestJson<ExtractedKeyResponse>("/ai/extract-key", {
+    method: "POST",
+    body: formData,
+    signal,
+    timeoutMs: AI_TIMEOUT_MS,
+  });
+}
+
+export async function scanAiSheet(
+  examId: ExamId,
+  studentIdentifier: string,
+  file: File,
+  signal?: AbortSignal
+): Promise<AiScanDraft> {
+  const formData = new FormData();
+  formData.append("student_identifier", studentIdentifier);
+  formData.append("file", file);
+
+  return requestJson<AiScanDraft>(
+    `/scan-ai/${encodeURIComponent(String(examId))}`,
+    {
+      method: "POST",
+      body: formData,
+      signal,
+      timeoutMs: AI_TIMEOUT_MS,
+    }
+  );
+}
+
+export async function confirmAiResult(
+  examId: ExamId,
+  payload: ConfirmAiResultPayload,
+  signal?: AbortSignal
+): Promise<ConfirmedAiResult> {
+  return requestJson<ConfirmedAiResult>(
+    `/results/${encodeURIComponent(String(examId))}/confirm`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
 }
 
 export async function getExamResults(
