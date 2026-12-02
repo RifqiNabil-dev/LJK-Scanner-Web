@@ -1,0 +1,27 @@
+{
+  "template_name": "LJK_Sekolah_Default",
+  "target_width": 1240,
+  "target_height": 1754,
+  "options": ["A", "B", "C", "D", "E"],
+  "bubble_radius": 14,
+  "fill_threshold": 0.45,
+  "ambiguity_margin": 0.12,
+  "columns": [
+    {
+      "start_question": 1,
+      "end_question": 20,
+      "first_bubble_x": 220,
+      "first_bubble_y": 540,
+      "col_spacing_x": 46,
+      "row_spacing_y": 52
+    },
+    {
+      "start_question": 21,
+      "end_question": 40,
+      "first_bubble_x": 680,
+      "first_bubble_y": 540,
+      "col_spacing_x": 46,
+      "row_spacing_y": 52
+    }
+  ]
+}
