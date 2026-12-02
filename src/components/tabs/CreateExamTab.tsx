@@ -350,7 +350,7 @@ export function CreateExamTab({ onCreated }: CreateExamTabProps) {
                 onChange={(event) => setTitle(event.target.value)}
                 placeholder="Contoh: SAS Bahasa Indonesia"
                 maxLength={120}
-                className="h-10 border-border bg-background text-foreground"
+                className="h-10 border-border bg-card text-foreground"
                 disabled={isSubmitting || isExtracting}
               />
             </div>
@@ -362,7 +362,7 @@ export function CreateExamTab({ onCreated }: CreateExamTabProps) {
                 onChange={(event) => setClassName(event.target.value)}
                 placeholder="Contoh: 8B"
                 maxLength={60}
-                className="h-10 border-border bg-background text-foreground"
+                className="h-10 border-border bg-card text-foreground"
                 disabled={isSubmitting || isExtracting}
               />
             </div>
@@ -382,7 +382,7 @@ export function CreateExamTab({ onCreated }: CreateExamTabProps) {
                   autoCorrect="off"
                   spellCheck={false}
                   disabled={isSubmitting}
-                  className="w-full resize-y rounded-lg border border-border bg-background px-2.5 py-2 font-mono text-base tracking-wider text-foreground uppercase transition-colors outline-none placeholder:text-text-tertiary focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/30 disabled:opacity-50 md:text-sm"
+                  className="w-full resize-y rounded-lg border border-border bg-card px-2.5 py-2 font-mono text-base tracking-wider text-foreground uppercase transition-colors outline-none placeholder:text-text-tertiary focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/30 disabled:opacity-50 md:text-sm"
                 />
                 <p className="text-xs text-muted-foreground">
                   Huruf yang diterima: A, B, C, D, E. Spasi dan tanda baca diabaikan.

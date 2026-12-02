@@ -52,7 +52,7 @@ export function AppHeader({
 
   return (
     <header className="sticky top-0 z-30 border-b border-border bg-card">
-      <div className="mx-auto flex w-full max-w-5xl flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-6">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2.5">
             <BrandLogo className="size-8 shrink-0" />
@@ -97,7 +97,7 @@ export function AppHeader({
             >
               <SelectTrigger
                 aria-label="Pilih sesi ujian aktif"
-                className="w-full border-border bg-card text-foreground data-[size=default]:h-9 sm:w-64"
+                className="w-full border-border bg-card text-foreground data-[size=default]:h-9 sm:w-64 lg:w-80"
               >
                 <SelectValue placeholder={selectPlaceholder} />
               </SelectTrigger>

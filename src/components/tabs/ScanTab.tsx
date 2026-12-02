@@ -237,7 +237,7 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
             maxLength={120}
             disabled={isScanning || isSavingAi}
             aria-invalid={!isAiExam && error !== null && !studentIdentifier.trim()}
-            className="h-12 border-border bg-background text-foreground placeholder:text-text-tertiary"
+            className="h-12 border-border bg-card text-foreground placeholder:text-text-tertiary"
           />
         </CardContent>
       </Card>

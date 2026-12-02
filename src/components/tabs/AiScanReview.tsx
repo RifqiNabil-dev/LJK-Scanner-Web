@@ -204,7 +204,7 @@ export function AiScanReview({
               }}
               maxLength={120}
               disabled={isSaving}
-              className="h-10 border-border bg-background text-foreground"
+              className="h-10 border-border bg-card text-foreground"
             />
             {nameError ? (
               <p role="alert" className="text-xs text-status-bad">
