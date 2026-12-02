@@ -5,6 +5,7 @@ import {
   FilePlus2,
   TableProperties,
 } from "lucide-react";
+import { Analytics } from "@vercel/analytics/react";
 import { AppHeader } from "@/components/layout/AppHeader";
 import { TeacherWorkspaceGate } from "@/components/TeacherWorkspaceGate";
 import { CreateExamTab } from "@/components/tabs/CreateExamTab";
@@ -287,6 +288,7 @@ export function App() {
       {workspace === null ? (
         <TeacherWorkspaceGate open onEnter={handleEnterWorkspace} />
       ) : null}
+      <Analytics />
     </div>
   );
 }
