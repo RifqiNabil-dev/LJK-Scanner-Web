@@ -15,7 +15,14 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { confirmAiResult, isApiError, scanAiSheet, scanSheet } from "@/lib/api";
+import {
+  confirmAiResult,
+  discardLiveDraft,
+  isApiError,
+  scanAiSheet,
+  scanSheet,
+  subscribeLiveScanEvents,
+} from "@/lib/api";
 import { formatScore, toImageSrc } from "@/lib/format";
 import { optimizeScanImage } from "@/lib/image";
 import type { AiGradedItem, AiScanDraft, Exam, ScanResult } from "@/types/omr";
@@ -44,12 +51,99 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
   const [error, setError] = useState<string | null>(null);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
   const [previewItem, setPreviewItem] = useState<AiGradedItem | null>(null);
+  const [isLiveSynced, setIsLiveSynced] = useState(false);
+
+  const currentDraftIdRef = useRef<string | null>(null);
+  const lastClearedDraftIdRef = useRef<string | null>(null);
+  const isLocalScanningRef = useRef(false);
+  const isLocalSavingRef = useRef(false);
 
   const isAiExam = activeExam?.exam_type === "ai_vision";
+  const activeExamId = activeExam?.id ?? null;
 
   useEffect(() => {
     return () => abortRef.current?.abort();
   }, []);
+
+  useEffect(() => {
+    if (activeExamId === null) {
+      setIsLiveSynced(false);
+      return;
+    }
+
+    return subscribeLiveScanEvents(activeExamId, {
+      onStatusChange: setIsLiveSynced,
+      onEvent: (event) => {
+        if (event.type === "connected") {
+          return;
+        }
+
+        if (event.type === "snapshot" || event.type === "scan_updated") {
+          if (isLocalScanningRef.current) {
+            return;
+          }
+          if (currentDraftIdRef.current === event.draft_id) {
+            return;
+          }
+
+          currentDraftIdRef.current = event.draft_id;
+          setError(null);
+          setIsPreviewOpen(false);
+          setPreviewItem(null);
+
+          if (event.kind === "ai_draft") {
+            setAiDraft(event.payload);
+            setOmrResult(null);
+            if (event.type === "scan_updated") {
+              toast.info(
+                `Hasil scan baru masuk (${event.payload.student_identifier || "Tanpa Nama"})`
+              );
+            }
+          } else {
+            setOmrResult(event.payload);
+            setAiDraft(null);
+            if (event.type === "scan_updated") {
+              toast.info(
+                `Hasil LJK ${event.payload.student_identifier} masuk dari perangkat lain`
+              );
+            }
+          }
+          return;
+        }
+
+        if (event.type === "draft_cleared") {
+          if (
+            isLocalSavingRef.current ||
+            (event.draft_id && lastClearedDraftIdRef.current === event.draft_id)
+          ) {
+            return;
+          }
+          if (
+            currentDraftIdRef.current === null ||
+            (event.draft_id && currentDraftIdRef.current !== event.draft_id)
+          ) {
+            return;
+          }
+
+          currentDraftIdRef.current = null;
+          setAiDraft(null);
+          setStudentIdentifier("");
+          setIsPreviewOpen(false);
+          setPreviewItem(null);
+          setError(null);
+
+          if (event.reason === "saved") {
+            const label = event.student_identifier
+              ? `Nilai ${event.student_identifier}`
+              : "Nilai";
+            toast.info(`${label} sudah disimpan dari perangkat lain`);
+          } else {
+            toast.info("Draf scan dibatalkan dari perangkat lain");
+          }
+        }
+      },
+    });
+  }, [activeExamId]);
 
   const handleOpenCamera = () => {
     if (!isAiExam && !studentIdentifier.trim()) {
@@ -78,6 +172,7 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
     const controller = new AbortController();
     abortRef.current = controller;
 
+    isLocalScanningRef.current = true;
     setIsScanning(true);
     setError(null);
     try {
@@ -101,8 +196,11 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
         if (controller.signal.aborted) {
           return;
         }
+        currentDraftIdRef.current = draft.draft_id ?? null;
         setAiDraft(draft);
         setOmrResult(null);
+        setIsPreviewOpen(false);
+        setPreviewItem(null);
         toast.success("Koreksi otomatis selesai — silakan tinjau nilai sebelum disimpan");
       } else {
         const data = await scanSheet(
@@ -114,8 +212,11 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
         if (controller.signal.aborted) {
           return;
         }
+        currentDraftIdRef.current = data.draft_id ?? null;
         setOmrResult(data);
         setAiDraft(null);
+        setIsPreviewOpen(false);
+        setPreviewItem(null);
         setStudentIdentifier("");
         toast.success(`LJK ${data.student_identifier} berhasil dikoreksi`);
       }
@@ -128,6 +229,7 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
       toast.error("Koreksi gagal");
     } finally {
       if (abortRef.current === controller) {
+        isLocalScanningRef.current = false;
         setIsScanning(false);
       }
     }
@@ -140,25 +242,58 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
     if (!activeExam) {
       return;
     }
+    const activeDraftId = aiDraft?.draft_id;
+    isLocalSavingRef.current = true;
     setIsSavingAi(true);
     setError(null);
     try {
       const saved = await confirmAiResult(activeExam.id, {
         student_identifier: finalStudentIdentifier,
         items: finalItems,
+        draft_id: activeDraftId,
       });
+      if (activeDraftId) {
+        lastClearedDraftIdRef.current = activeDraftId;
+      }
+      currentDraftIdRef.current = null;
       toast.success(
         `Nilai ${saved.student_identifier} (${formatScore(saved.score)}) tersimpan ke Rekap`
       );
       setAiDraft(null);
       setStudentIdentifier("");
       setIsPreviewOpen(false);
+      setPreviewItem(null);
     } catch (err) {
+      if (isApiError(err) && err.status === 409) {
+        currentDraftIdRef.current = null;
+        setAiDraft(null);
+        setStudentIdentifier("");
+        setIsPreviewOpen(false);
+        setPreviewItem(null);
+        toast.info(err.message);
+        return;
+      }
       const message = isApiError(err) ? err.message : "Gagal menyimpan nilai ke rekap.";
       setError(message);
       toast.error("Gagal menyimpan nilai");
     } finally {
+      isLocalSavingRef.current = false;
       setIsSavingAi(false);
+    }
+  };
+
+  const handleDiscardAiDraft = () => {
+    const activeDraftId = aiDraft?.draft_id;
+    if (activeDraftId) {
+      lastClearedDraftIdRef.current = activeDraftId;
+    }
+    currentDraftIdRef.current = null;
+    setAiDraft(null);
+    setPreviewItem(null);
+    setIsPreviewOpen(false);
+    setError(null);
+    if (activeExam) {
+      void discardLiveDraft(activeExam.id, activeDraftId);
     }
   };
 
@@ -200,15 +335,30 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
               </CardTitle>
               <CardDescription>Kelas {activeExam.class_name}</CardDescription>
             </div>
-            {isAiExam ? (
-              <Badge
-                variant="outline"
-                className="border-brand-accent/50 bg-brand-accent/10 text-foreground"
-              >
-                <Sparkles className="size-3 text-brand-accent" aria-hidden="true" />
-                Mode Auto Asesmen
-              </Badge>
-            ) : null}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {isLiveSynced ? (
+                <Badge
+                  variant="outline"
+                  className="border-border bg-background text-muted-foreground"
+                  title="Hasil scan akan otomatis tampil di perangkat lain dengan kode guru yang sama"
+                >
+                  <span
+                    className="size-1.5 rounded-full bg-status-ok"
+                    aria-hidden="true"
+                  />
+                  Sinkron aktif
+                </Badge>
+              ) : null}
+              {isAiExam ? (
+                <Badge
+                  variant="outline"
+                  className="border-brand-accent/50 bg-brand-accent/10 text-foreground"
+                >
+                  <Sparkles className="size-3 text-brand-accent" aria-hidden="true" />
+                  Mode Auto Asesmen
+                </Badge>
+              ) : null}
+            </div>
           </div>
         </CardHeader>
         <CardContent className="space-y-1.5">
@@ -271,7 +421,7 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
           </motion.div>
         ) : aiDraft ? (
           <motion.div
-            key="ai-draft"
+            key={aiDraft.draft_id ?? "ai-draft"}
             initial={reduceMotion ? false : { opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0 }}
@@ -284,17 +434,13 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
                 setPreviewItem(item ?? null);
                 setIsPreviewOpen(true);
               }}
-              onDiscard={() => {
-                setAiDraft(null);
-                setPreviewItem(null);
-                setError(null);
-              }}
+              onDiscard={handleDiscardAiDraft}
               onConfirmSave={(name, items) => void handleConfirmAiSave(name, items)}
             />
           </motion.div>
         ) : omrResult ? (
           <motion.div
-            key={String(omrResult.result_id)}
+            key={omrResult.draft_id ?? String(omrResult.result_id)}
             initial={reduceMotion ? false : { opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0 }}

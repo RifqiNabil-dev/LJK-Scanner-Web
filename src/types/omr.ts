@@ -66,6 +66,7 @@ export interface QuestionDetail {
 }
 
 export interface ScanResult {
+  draft_id?: string;
   result_id: string | number;
   student_identifier: string;
   score: number;
@@ -88,6 +89,7 @@ export interface AiGradedItem {
 }
 
 export interface AiScanDraft {
+  draft_id?: string;
   exam_id: ExamId;
   detected_student_name: string;
   detected_student_number: string;
@@ -105,6 +107,7 @@ export interface AiScanDraft {
 export interface ConfirmAiResultPayload {
   student_identifier: string;
   items: AiGradedItem[];
+  draft_id?: string;
 }
 
 export interface ConfirmedAiResult {
@@ -127,3 +130,24 @@ export interface ExamResultSummary {
   ambiguous_count: number;
   created_at: string;
 }
+
+export type LiveSyncEvent =
+  | { type: "connected" }
+  | {
+      type: "snapshot" | "scan_updated";
+      draft_id: string;
+      kind: "ai_draft";
+      payload: AiScanDraft;
+    }
+  | {
+      type: "snapshot" | "scan_updated";
+      draft_id: string;
+      kind: "omr_result";
+      payload: ScanResult;
+    }
+  | {
+      type: "draft_cleared";
+      draft_id: string;
+      reason: "saved" | "discarded";
+      student_identifier?: string;
+    };

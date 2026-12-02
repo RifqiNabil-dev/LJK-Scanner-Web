@@ -6,12 +6,14 @@ import json
 import logging
 import os
 import secrets
+import time
 from typing import Dict, List, Literal
 import uuid
 
 import cv2
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.ai_grader import (
@@ -25,8 +27,9 @@ from app.ai_grader import (
 from app.database import BASE_DIR, get_db, init_db, is_turso_enabled
 from app.feature_align import align_to_template
 from app.image_loader import load_image_from_bytes
+from app.live_sync import live_sync
 from app.omr_reader import grade_aligned_ljk
-from app.rate_limit import limit_requests
+from app.rate_limit import limit_requests, rate_limiter
 
 logger = logging.getLogger("omr-backend")
 
@@ -35,11 +38,15 @@ CONFIG_PATH = BASE_DIR / "templates" / "ljk_config.json"
 SCANS_DIR = BASE_DIR / "storage" / "scans"
 
 IS_PROD = os.getenv("APP_ENV", "production").strip().lower() == "production"
-SAVE_SCAN_IMAGES = os.getenv("SAVE_SCAN_IMAGES", "true").strip().lower() in {
+SAVE_SCAN_IMAGES = os.getenv("SAVE_SCAN_IMAGES", "false").strip().lower() in {
     "1",
     "true",
     "yes",
 }
+SCAN_IMAGE_RETENTION_DAYS = max(1, int(os.getenv("SCAN_IMAGE_RETENTION_DAYS", "30")))
+WORKSPACE_REGISTRATION_PIN = os.getenv("WORKSPACE_REGISTRATION_PIN", "").strip()
+AI_GLOBAL_DAILY_LIMIT = max(1, int(os.getenv("AI_GLOBAL_DAILY_LIMIT", "500")))
+AI_WORKSPACE_HOURLY_LIMIT = max(1, int(os.getenv("AI_WORKSPACE_HOURLY_LIMIT", "100")))
 RAW_ALLOWED_ORIGINS = os.getenv(
     "ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
 )
@@ -71,23 +78,38 @@ MAX_AI_RUBRIC_ITEMS = 100
 ExamType = Literal["omr", "ai_vision"]
 
 
+def cleanup_old_scan_images(max_age_days: int = SCAN_IMAGE_RETENTION_DAYS) -> None:
+    if not SCANS_DIR.exists():
+        return
+    cutoff = time.time() - (max_age_days * 86_400)
+    for item in SCANS_DIR.glob("*.jpg"):
+        try:
+            if item.is_file() and item.stat().st_mtime < cutoff:
+                item.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
     if SAVE_SCAN_IMAGES:
         SCANS_DIR.mkdir(parents=True, exist_ok=True)
+        cleanup_old_scan_images()
     logger.info(
-        "LJK OMR Engine dimulai (database=%s, ai_ready=%s, save_scan_images=%s)",
+        "LJK OMR Engine dimulai (database=%s, ai_ready=%s, save_scan_images=%s, invite_pin=%s)",
         "turso" if is_turso_enabled() else "sqlite",
         is_ai_enabled(),
         SAVE_SCAN_IMAGES,
+        bool(WORKSPACE_REGISTRATION_PIN),
     )
     yield
+    live_sync.shutdown()
 
 
 app = FastAPI(
     title="LJK OMR Engine",
-    version="1.3.0",
+    version="1.4.0",
     lifespan=lifespan,
     docs_url=None if IS_PROD else "/docs",
     redoc_url=None if IS_PROD else "/redoc",
@@ -100,6 +122,19 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "X-Teacher-Code"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.url.path.startswith(
+        ("/exams", "/results", "/scan", "/ai", "/workspaces")
+    ):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 
 class ExamCreate(BaseModel):
@@ -154,6 +189,7 @@ class ExamCreate(BaseModel):
 
 class WorkspaceCreate(BaseModel):
     teacher_name: str = Field(..., min_length=1, max_length=80)
+    registration_pin: str = Field(default="", max_length=64)
 
     @field_validator("teacher_name")
     @classmethod
@@ -167,6 +203,7 @@ class WorkspaceCreate(BaseModel):
 class ConfirmAiResultPayload(BaseModel):
     student_identifier: str = Field(..., min_length=1, max_length=120)
     items: List[AiGradedItem] = Field(..., min_length=1, max_length=MAX_AI_RUBRIC_ITEMS)
+    draft_id: str | None = Field(default=None, max_length=64)
 
     @field_validator("student_identifier")
     @classmethod
@@ -175,6 +212,10 @@ class ConfirmAiResultPayload(BaseModel):
         if not cleaned:
             raise ValueError("Nama atau identitas siswa wajib diisi.")
         return cleaned
+
+
+class DiscardDraftPayload(BaseModel):
+    draft_id: str | None = Field(default=None, max_length=64)
 
 
 def require_workspace(
@@ -196,6 +237,22 @@ def require_workspace(
             detail="Kode ruang kerja tidak valid atau tidak terdaftar.",
         )
     return code
+
+
+def enforce_ai_budget(teacher_code: str = Depends(require_workspace)) -> str:
+    rate_limiter.check(
+        "ai_global:day",
+        AI_GLOBAL_DAILY_LIMIT,
+        window_seconds=86_400,
+        detail="Batas kuota harian AI server telah tercapai. Coba lagi besok.",
+    )
+    rate_limiter.check(
+        f"ai_ws_hour:{teacher_code}",
+        AI_WORKSPACE_HOURLY_LIMIT,
+        window_seconds=3_600,
+        detail="Batas pemindaian AI per jam untuk ruang kerja ini tercapai. Tunggu beberapa saat.",
+    )
+    return teacher_code
 
 
 async def read_limited_upload(
@@ -253,11 +310,7 @@ def encode_ai_and_preview_jpeg(
 
 @app.get("/")
 def health_check():
-    return {
-        "status": "online",
-        "ready": TEMPLATE_IMG_PATH.exists() and CONFIG_PATH.exists(),
-        "ai_ready": is_ai_enabled(),
-    }
+    return {"status": "online"}
 
 
 @app.post(
@@ -265,6 +318,16 @@ def health_check():
     dependencies=[Depends(limit_requests("create_workspace", max_requests=5, window_seconds=60))],
 )
 def create_workspace(payload: WorkspaceCreate):
+    if WORKSPACE_REGISTRATION_PIN:
+        provided_pin = payload.registration_pin.strip()
+        if not provided_pin or not secrets.compare_digest(
+            provided_pin, WORKSPACE_REGISTRATION_PIN
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Kode undangan tidak valid. Hubungi admin untuk mendapatkan kode undangan.",
+            )
+
     clean_name = "".join(c for c in payload.teacher_name.upper() if c.isalpha())[:6] or "GURU"
 
     with get_db() as db:
@@ -322,7 +385,7 @@ def verify_workspace(code: str):
 )
 async def ai_extract_key(
     file: UploadFile = File(...),
-    _teacher_code: str = Depends(require_workspace),
+    _teacher_code: str = Depends(enforce_ai_budget),
 ):
     if not is_ai_enabled():
         raise HTTPException(
@@ -393,7 +456,10 @@ def create_exam(
     }
 
 
-@app.get("/exams")
+@app.get(
+    "/exams",
+    dependencies=[Depends(limit_requests("list_exams", max_requests=60, window_seconds=60))],
+)
 def list_exams(teacher_code: str = Depends(require_workspace)):
     with get_db() as db:
         return db.fetch_all(
@@ -407,64 +473,33 @@ def list_exams(teacher_code: str = Depends(require_workspace)):
         )
 
 
-@app.post(
-    "/scan/{exam_id}",
-    dependencies=[Depends(limit_requests("scan_ljk", max_requests=30, window_seconds=60))],
-)
-async def scan_ljk(
-    exam_id: int,
-    student_identifier: str = Form("Tanpa Nama"),
-    file: UploadFile = File(...),
-    teacher_code: str = Depends(require_workspace),
-):
-    if not TEMPLATE_IMG_PATH.exists() or not CONFIG_PATH.exists():
-        raise HTTPException(
-            status_code=503,
-            detail="Konfigurasi template OMR belum tersedia di server.",
-        )
-
-    cleaned_student = student_identifier.strip()[:120] or "Tanpa Nama"
-
+def _fetch_owned_exam(exam_id: int, teacher_code: str) -> dict | None:
     with get_db() as db:
-        exam = db.fetch_one(
+        return db.fetch_one(
             "SELECT * FROM exams WHERE id = ? AND teacher_code = ?",
             (exam_id, teacher_code),
         )
 
-    if not exam:
-        raise HTTPException(status_code=404, detail="Ujian tidak ditemukan.")
 
-    if (exam.get("exam_type") or "omr") != "omr":
-        raise HTTPException(
-            status_code=400,
-            detail="Ujian ini menggunakan mode Lembar Asesmen AI, bukan OMR bulatan.",
-        )
+def _process_omr_pipeline(
+    exam_id: int,
+    cleaned_student: str,
+    file_bytes: bytes,
+    answer_key: dict,
+) -> dict:
+    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    template_bgr = cv2.imread(str(TEMPLATE_IMG_PATH))
+    if template_bgr is None:
+        raise RuntimeError("Gagal membaca file template OMR.")
 
-    file_bytes = await read_limited_upload(file)
-
-    try:
-        answer_key = json.loads(exam["answer_key"])
-        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        template_bgr = cv2.imread(str(TEMPLATE_IMG_PATH))
-        if template_bgr is None:
-            raise RuntimeError("Gagal membaca file template OMR.")
-
-        photo_bgr = load_image_from_bytes(file_bytes)
-        aligned_bgr = align_to_template(
-            photo_bgr,
-            template_bgr,
-            config["target_width"],
-            config["target_height"],
-        )
-        graded = grade_aligned_ljk(aligned_bgr, config, answer_key)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("Kesalahan pemrosesan gambar LJK (exam_id=%s)", exam_id)
-        raise HTTPException(
-            status_code=500,
-            detail="Terjadi kesalahan internal saat memproses gambar LJK.",
-        ) from exc
+    photo_bgr = load_image_from_bytes(file_bytes)
+    aligned_bgr = align_to_template(
+        photo_bgr,
+        template_bgr,
+        config["target_width"],
+        config["target_height"],
+    )
+    graded = grade_aligned_ljk(aligned_bgr, config, answer_key)
 
     saved_path_str = ""
     if SAVE_SCAN_IMAGES:
@@ -501,7 +536,6 @@ async def scan_ljk(
         db.commit()
 
     result_id = inserted["id"] if inserted else None
-
     _, buffer = cv2.imencode(
         ".jpg", graded["overlay_image"], [cv2.IMWRITE_JPEG_QUALITY, 75]
     )
@@ -520,6 +554,58 @@ async def scan_ljk(
 
 
 @app.post(
+    "/scan/{exam_id}",
+    dependencies=[Depends(limit_requests("scan_ljk", max_requests=30, window_seconds=60))],
+)
+async def scan_ljk(
+    exam_id: int,
+    student_identifier: str = Form("Tanpa Nama"),
+    file: UploadFile = File(...),
+    teacher_code: str = Depends(require_workspace),
+):
+    if not TEMPLATE_IMG_PATH.exists() or not CONFIG_PATH.exists():
+        raise HTTPException(
+            status_code=503,
+            detail="Konfigurasi template OMR belum tersedia di server.",
+        )
+
+    cleaned_student = student_identifier.strip()[:120] or "Tanpa Nama"
+    exam = await asyncio.to_thread(_fetch_owned_exam, exam_id, teacher_code)
+
+    if not exam:
+        raise HTTPException(status_code=404, detail="Ujian tidak ditemukan.")
+
+    if (exam.get("exam_type") or "omr") != "omr":
+        raise HTTPException(
+            status_code=400,
+            detail="Ujian ini menggunakan mode Lembar Asesmen AI, bukan OMR bulatan.",
+        )
+
+    file_bytes = await read_limited_upload(file)
+
+    try:
+        answer_key = json.loads(exam["answer_key"])
+        response_payload = await asyncio.to_thread(
+            _process_omr_pipeline, exam_id, cleaned_student, file_bytes, answer_key
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Kesalahan pemrosesan gambar LJK (exam_id=%s)", exam_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Terjadi kesalahan internal saat memproses gambar LJK.",
+        ) from exc
+
+    draft_id = live_sync.publish_scan(
+        teacher_code, exam_id, "omr_result", response_payload
+    )
+    return {**response_payload, "draft_id": draft_id}
+
+
+@app.post(
     "/scan-ai/{exam_id}",
     dependencies=[Depends(limit_requests("scan_ai", max_requests=20, window_seconds=60))],
 )
@@ -527,7 +613,7 @@ async def scan_ai_sheet(
     exam_id: int,
     student_identifier: str = Form(""),
     file: UploadFile = File(...),
-    teacher_code: str = Depends(require_workspace),
+    teacher_code: str = Depends(enforce_ai_budget),
 ):
     if not is_ai_enabled():
         raise HTTPException(
@@ -535,11 +621,7 @@ async def scan_ai_sheet(
             detail="Layanan koreksi AI belum dikonfigurasi di server.",
         )
 
-    with get_db() as db:
-        exam = db.fetch_one(
-            "SELECT * FROM exams WHERE id = ? AND teacher_code = ?",
-            (exam_id, teacher_code),
-        )
+    exam = await asyncio.to_thread(_fetch_owned_exam, exam_id, teacher_code)
 
     if not exam:
         raise HTTPException(status_code=404, detail="Ujian tidak ditemukan.")
@@ -592,7 +674,7 @@ async def scan_ai_sheet(
 
     preview_b64 = base64.b64encode(preview_jpeg_bytes).decode("utf-8")
 
-    return {
+    response_payload = {
         "exam_id": exam_id,
         "detected_student_name": detected_name,
         "detected_student_number": detected_number,
@@ -606,6 +688,10 @@ async def scan_ai_sheet(
         "items": summary["items"],
         "preview_image_base64": f"data:image/jpeg;base64,{preview_b64}",
     }
+    draft_id = live_sync.publish_scan(
+        teacher_code, exam_id, "ai_draft", response_payload
+    )
+    return {**response_payload, "draft_id": draft_id}
 
 
 @app.post(
@@ -617,6 +703,12 @@ def confirm_ai_result(
     payload: ConfirmAiResultPayload,
     teacher_code: str = Depends(require_workspace),
 ):
+    if payload.draft_id and live_sync.is_already_saved(payload.draft_id):
+        raise HTTPException(
+            status_code=409,
+            detail="Nilai lembar ini sudah disimpan dari perangkat lain.",
+        )
+
     with get_db() as db:
         exam = db.fetch_one(
             "SELECT * FROM exams WHERE id = ? AND teacher_code = ?",
@@ -651,6 +743,10 @@ def confirm_ai_result(
         )
         db.commit()
 
+    live_sync.mark_saved_and_clear(
+        teacher_code, exam_id, payload.draft_id, payload.student_identifier
+    )
+
     return {
         "result_id": inserted["id"] if inserted else None,
         "student_identifier": payload.student_identifier,
@@ -663,7 +759,65 @@ def confirm_ai_result(
     }
 
 
-@app.get("/results/{exam_id}")
+@app.get(
+    "/live/events/{exam_id}",
+    dependencies=[Depends(limit_requests("live_events", max_requests=20, window_seconds=60))],
+)
+async def stream_live_scan_events(
+    exam_id: int,
+    request: Request,
+    teacher_code: str = Depends(require_workspace),
+):
+    exam = await asyncio.to_thread(_fetch_owned_exam, exam_id, teacher_code)
+    if not exam:
+        raise HTTPException(status_code=404, detail="Ujian tidak ditemukan.")
+
+    if not live_sync.can_accept_subscriber(teacher_code, exam_id):
+        raise HTTPException(
+            status_code=429,
+            detail="Terlalu banyak perangkat tersambung bersamaan pada sesi ujian ini.",
+        )
+
+    return StreamingResponse(
+        live_sync.subscribe(teacher_code, exam_id, request),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post(
+    "/live/draft/{exam_id}/discard",
+    dependencies=[Depends(limit_requests("discard_draft", max_requests=30, window_seconds=60))],
+)
+def discard_live_draft(
+    exam_id: int,
+    payload: DiscardDraftPayload | None = None,
+    teacher_code: str = Depends(require_workspace),
+):
+    with get_db() as db:
+        exam = db.fetch_one(
+            "SELECT 1 FROM exams WHERE id = ? AND teacher_code = ?",
+            (exam_id, teacher_code),
+        )
+    if not exam:
+        raise HTTPException(status_code=404, detail="Ujian tidak ditemukan.")
+
+    cleared = live_sync.discard(
+        teacher_code,
+        exam_id,
+        payload.draft_id if payload else None,
+    )
+    return {"cleared": cleared}
+
+
+@app.get(
+    "/results/{exam_id}",
+    dependencies=[Depends(limit_requests("get_results", max_requests=60, window_seconds=60))],
+)
 def get_exam_results(
     exam_id: int,
     teacher_code: str = Depends(require_workspace),

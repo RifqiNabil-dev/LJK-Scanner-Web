@@ -40,8 +40,22 @@ def migrate(sqlite_path: Path) -> None:
         workspaces = local_conn.execute(
             "SELECT code, teacher_name, created_at FROM workspaces"
         ).fetchall()
+        exam_cols = {
+            row["name"]
+            for row in local_conn.execute("PRAGMA table_info(exams)").fetchall()
+        }
+        has_exam_type = "exam_type" in exam_cols
+        has_rubric_json = "rubric_json" in exam_cols
         exams = local_conn.execute(
-            "SELECT id, teacher_code, title, class_name, answer_key, created_at FROM exams ORDER BY id ASC"
+            f"""
+            SELECT id, teacher_code, title, class_name,
+                   {"COALESCE(exam_type, 'omr')" if has_exam_type else "'omr'"} AS exam_type,
+                   answer_key,
+                   {"rubric_json" if has_rubric_json else "NULL"} AS rubric_json,
+                   created_at
+            FROM exams
+            ORDER BY id ASC
+            """
         ).fetchall()
         results = local_conn.execute(
             """
@@ -69,15 +83,18 @@ def migrate(sqlite_path: Path) -> None:
         for row in exams:
             remote.execute(
                 """
-                INSERT OR IGNORE INTO exams (id, teacher_code, title, class_name, answer_key, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT OR IGNORE INTO exams
+                (id, teacher_code, title, class_name, exam_type, answer_key, rubric_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row["id"],
                     row["teacher_code"],
                     row["title"],
                     row["class_name"],
+                    row["exam_type"],
                     row["answer_key"],
+                    row["rubric_json"],
                     row["created_at"],
                 ),
             )

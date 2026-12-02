@@ -32,6 +32,7 @@ export function TeacherWorkspaceGate({ open, onEnter }: TeacherWorkspaceGateProp
   const [tab, setTab] = useState<GateTab>("create");
 
   const [teacherName, setTeacherName] = useState("");
+  const [registrationPin, setRegistrationPin] = useState("");
   const [isCreating, setIsCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [createdWorkspace, setCreatedWorkspace] = useState<Workspace | null>(null);
@@ -50,7 +51,7 @@ export function TeacherWorkspaceGate({ open, onEnter }: TeacherWorkspaceGateProp
     setIsCreating(true);
     setCreateError(null);
     try {
-      setCreatedWorkspace(await createWorkspace(teacherName));
+      setCreatedWorkspace(await createWorkspace(teacherName, registrationPin));
     } catch (error) {
       setCreateError(errorMessage(error, "Gagal membuat kode baru."));
     } finally {
@@ -194,6 +195,20 @@ export function TeacherWorkspaceGate({ open, onEnter }: TeacherWorkspaceGateProp
                     disabled={isCreating}
                   />
                 </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="registration-pin">Kode Undangan</Label>
+                  <Input
+                    id="registration-pin"
+                    type="password"
+                    value={registrationPin}
+                    onChange={(event) => setRegistrationPin(event.target.value)}
+                    placeholder="Masukkan kode undangan dari admin"
+                    autoComplete="off"
+                    maxLength={64}
+                    className="h-10 border-border bg-card font-mono"
+                    disabled={isCreating}
+                  />
+                </div>
                 {createError ? (
                   <p role="alert" className="text-sm text-status-bad">
                     {createError}
@@ -219,7 +234,6 @@ export function TeacherWorkspaceGate({ open, onEnter }: TeacherWorkspaceGateProp
                   id="teacher-code"
                   value={codeInput}
                   onChange={(event) => setCodeInput(event.target.value.toUpperCase())}
-                  placeholder="ADEL-CU73"
                   autoComplete="off"
                   autoCapitalize="characters"
                   spellCheck={false}

@@ -59,7 +59,12 @@ def _open_raw_connection() -> Any:
                 "Jalankan: pip install libsql"
             ) from exc
 
-        return libsql.connect(database=url, auth_token=token)
+        conn = libsql.connect(database=url, auth_token=token)
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+        except Exception:
+            pass
+        return conn
 
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=5.0)

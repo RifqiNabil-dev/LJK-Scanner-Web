@@ -8,11 +8,12 @@ import type {
   ExamId,
   ExamResultSummary,
   ExtractedKeyResponse,
+  LiveSyncEvent,
   ScanResult,
   Workspace,
 } from "@/types/omr";
 
-const TEACHER_SCOPED_PREFIXES = ["/exams", "/scan", "/scan-ai", "/results", "/ai"];
+const TEACHER_SCOPED_PREFIXES = ["/exams", "/scan", "/scan-ai", "/results", "/ai", "/live"];
 
 function isTeacherScoped(path: string): boolean {
   return TEACHER_SCOPED_PREFIXES.some(
@@ -233,13 +234,18 @@ function normalizeWorkspace(raw: RawWorkspace, fallbackName: string): Workspace 
 
 export async function createWorkspace(
   teacherName: string,
+  registrationPin?: string,
   signal?: AbortSignal
 ): Promise<Workspace> {
   const trimmedName = teacherName.trim();
+  const trimmedPin = registrationPin?.trim() ?? "";
   const raw = await requestJson<RawWorkspace>("/workspaces", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ teacher_name: trimmedName }),
+    body: JSON.stringify({
+      teacher_name: trimmedName,
+      ...(trimmedPin ? { registration_pin: trimmedPin } : {}),
+    }),
     signal,
   });
   return normalizeWorkspace(raw, trimmedName);
@@ -358,4 +364,168 @@ export async function getExamResults(
       signal,
     }
   );
+}
+
+export async function discardLiveDraft(
+  examId: ExamId,
+  draftId?: string
+): Promise<void> {
+  try {
+    await requestJson<{ cleared: boolean }>(
+      `/live/draft/${encodeURIComponent(String(examId))}/discard`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(draftId ? { draft_id: draftId } : {}),
+        timeoutMs: 8_000,
+      }
+    );
+  } catch {
+    // Abaikan error jaringan saat membatalkan draf agar UX tetap responsif
+  }
+}
+
+export interface LiveSyncCallbacks {
+  onEvent: (event: LiveSyncEvent) => void;
+  onStatusChange?: (connected: boolean) => void;
+}
+
+export function subscribeLiveScanEvents(
+  examId: ExamId,
+  callbacks: LiveSyncCallbacks
+): () => void {
+  const baseUrl = getApiBaseUrl();
+  const teacherCode = getTeacherCode();
+  if (!baseUrl || !teacherCode) {
+    callbacks.onStatusChange?.(false);
+    return () => {};
+  }
+
+  let closed = false;
+  let retryDelayMs = 2_000;
+  let retryTimer: number | null = null;
+  let activeController: AbortController | null = null;
+
+  const url = `${baseUrl}/live/events/${encodeURIComponent(String(examId))}`;
+
+  const scheduleReconnect = () => {
+    if (closed) {
+      return;
+    }
+    const wait = retryDelayMs;
+    retryDelayMs = Math.min(retryDelayMs * 2, 10_000);
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      void connect();
+    }, wait);
+  };
+
+  const connect = async () => {
+    if (closed) {
+      return;
+    }
+
+    const controller = new AbortController();
+    activeController = controller;
+
+    try {
+      const response = await fetch(url, {
+        method: "GET",
+        headers: {
+          Accept: "text/event-stream",
+          "X-Teacher-Code": teacherCode,
+        },
+        cache: "no-store",
+        signal: controller.signal,
+      });
+
+      if (!response.ok || !response.body) {
+        callbacks.onStatusChange?.(false);
+        if (response.status === 401 || response.status === 403 || response.status === 404) {
+          return;
+        }
+        scheduleReconnect();
+        return;
+      }
+
+      retryDelayMs = 2_000;
+      callbacks.onStatusChange?.(true);
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary !== -1) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+
+          const dataLines = frame
+            .split("\n")
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).trimStart());
+
+          if (dataLines.length > 0) {
+            try {
+              const parsed = JSON.parse(dataLines.join("\n")) as LiveSyncEvent;
+              callbacks.onEvent(parsed);
+            } catch {
+              // Abaikan frame non-JSON
+            }
+          }
+
+          boundary = buffer.indexOf("\n\n");
+        }
+      }
+    } catch {
+      if (closed || controller.signal.aborted) {
+        return;
+      }
+    } finally {
+      if (activeController === controller) {
+        activeController = null;
+      }
+      if (!closed) {
+        callbacks.onStatusChange?.(false);
+        scheduleReconnect();
+      }
+    }
+  };
+
+  const handleVisibility = () => {
+    if (
+      !closed &&
+      document.visibilityState === "visible" &&
+      activeController === null
+    ) {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      retryDelayMs = 2_000;
+      void connect();
+    }
+  };
+
+  document.addEventListener("visibilitychange", handleVisibility);
+  void connect();
+
+  return () => {
+    closed = true;
+    document.removeEventListener("visibilitychange", handleVisibility);
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    activeController?.abort();
+    activeController = null;
+    callbacks.onStatusChange?.(false);
+  };
 }
