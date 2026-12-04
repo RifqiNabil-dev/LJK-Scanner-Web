@@ -95,7 +95,7 @@ function extractErrorMessage(payload: unknown): string | null {
 }
 
 interface RequestOptions {
-  method?: "GET" | "POST";
+  method?: "GET" | "POST" | "DELETE";
   body?: BodyInit;
   headers?: HeadersInit;
   signal?: AbortSignal;
@@ -361,6 +361,20 @@ export async function getExamResults(
     `/results/${encodeURIComponent(String(examId))}`,
     {
       method: "GET",
+      signal,
+    }
+  );
+}
+
+export async function deleteExamResult(
+  examId: ExamId,
+  resultId: string | number,
+  signal?: AbortSignal
+): Promise<void> {
+  await requestJson<{ deleted: boolean }>(
+    `/results/${encodeURIComponent(String(examId))}/${encodeURIComponent(String(resultId))}`,
+    {
+      method: "DELETE",
       signal,
     }
   );

@@ -5,6 +5,7 @@ from datetime import datetime
 import json
 import logging
 import os
+from pathlib import Path
 import secrets
 import time
 from typing import Dict, List, Literal
@@ -119,7 +120,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-Teacher-Code"],
 )
 
@@ -844,3 +845,48 @@ def get_exam_results(
             """,
             (exam_id,),
         )
+
+
+@app.delete(
+    "/results/{exam_id}/{result_id}",
+    dependencies=[Depends(limit_requests("delete_result", max_requests=30, window_seconds=60))],
+)
+def delete_exam_result(
+    exam_id: int,
+    result_id: int,
+    teacher_code: str = Depends(require_workspace),
+):
+    with get_db() as db:
+        exam = db.fetch_one(
+            "SELECT 1 FROM exams WHERE id = ? AND teacher_code = ?",
+            (exam_id, teacher_code),
+        )
+        if not exam:
+            raise HTTPException(status_code=404, detail="Ujian tidak ditemukan.")
+
+        target = db.fetch_one(
+            "SELECT id, image_path FROM scan_results WHERE id = ? AND exam_id = ?",
+            (result_id, exam_id),
+        )
+        if not target:
+            raise HTTPException(
+                status_code=404, detail="Data hasil siswa tidak ditemukan."
+            )
+
+        db.execute(
+            "DELETE FROM scan_results WHERE id = ? AND exam_id = ?",
+            (result_id, exam_id),
+        )
+        db.commit()
+
+    raw_image_path = (target.get("image_path") or "").strip()
+    if raw_image_path:
+        try:
+            scans_root = SCANS_DIR.resolve()
+            img_path = Path(raw_image_path).resolve()
+            if img_path.is_relative_to(scans_root) and img_path.is_file():
+                img_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return {"deleted": True, "result_id": result_id}

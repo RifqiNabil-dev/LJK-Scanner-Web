@@ -1,7 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Download, Loader2, RefreshCw } from "lucide-react";
+import { AlertTriangle, Download, Loader2, RefreshCw, Trash2 } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   Table,
   TableBody,
@@ -10,7 +19,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { getExamResults, isApiError } from "@/lib/api";
+import { deleteExamResult, getExamResults, isApiError } from "@/lib/api";
 import { buildCsv, downloadCsv, slugify } from "@/lib/csv";
 import { formatDateTime, formatScore } from "@/lib/format";
 import type { Exam, ExamResultSummary } from "@/types/omr";
@@ -35,6 +44,8 @@ function formatDecimalId(value: number): string {
 export function ResultsTab({ activeExam }: ResultsTabProps) {
   const [refreshToken, setRefreshToken] = useState(0);
   const [fetched, setFetched] = useState<FetchState | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<ExamResultSummary | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   const examId = activeExam ? String(activeExam.id) : null;
   const requestKey = examId !== null ? `${examId}:${refreshToken}` : null;
@@ -105,6 +116,33 @@ export function ResultsTab({ activeExam }: ResultsTabProps) {
       ])
     );
     downloadCsv(`rekap-${slugify(activeExam.title)}-${slugify(activeExam.class_name)}.csv`, csv);
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!activeExam || !pendingDelete) {
+      return;
+    }
+    const target = pendingDelete;
+    setIsDeleting(true);
+    try {
+      await deleteExamResult(activeExam.id, target.id);
+      setFetched((prev) =>
+        prev && prev.key === requestKey
+          ? {
+              ...prev,
+              rows: prev.rows.filter((item) => String(item.id) !== String(target.id)),
+            }
+          : prev
+      );
+      setPendingDelete(null);
+      toast.success(`Data "${target.student_identifier}" dihapus dari rekap`);
+    } catch (err) {
+      toast.error(
+        isApiError(err) ? err.message : "Gagal menghapus data hasil siswa."
+      );
+    } finally {
+      setIsDeleting(false);
+    }
   };
 
   if (!activeExam) {
@@ -195,7 +233,8 @@ export function ResultsTab({ activeExam }: ResultsTabProps) {
                   <TableHead className="text-right text-text-tertiary">Benar</TableHead>
                   <TableHead className="text-right text-text-tertiary">Salah</TableHead>
                   <TableHead className="text-right text-text-tertiary">{ambiguousLabel}</TableHead>
-                  <TableHead className="pr-4 text-right text-text-tertiary">Waktu koreksi</TableHead>
+                  <TableHead className="text-right text-text-tertiary">Waktu koreksi</TableHead>
+                  <TableHead className="w-16 pr-4 text-right text-text-tertiary">Aksi</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -219,8 +258,21 @@ export function ResultsTab({ activeExam }: ResultsTabProps) {
                     <TableCell className="text-right font-mono text-status-warn tabular-nums">
                       {row.ambiguous_count}
                     </TableCell>
-                    <TableCell className="pr-4 text-right font-mono text-xs text-muted-foreground tabular-nums">
+                    <TableCell className="text-right font-mono text-xs text-muted-foreground tabular-nums">
                       {formatDateTime(row.created_at)}
+                    </TableCell>
+                    <TableCell className="pr-4 text-right">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        onClick={() => setPendingDelete(row)}
+                        aria-label={`Hapus hasil ${row.student_identifier}`}
+                        title="Hapus data siswa"
+                        className="size-8 text-text-tertiary hover:bg-status-bad-bg hover:text-status-bad"
+                      >
+                        <Trash2 className="size-4" aria-hidden="true" />
+                      </Button>
                     </TableCell>
                   </TableRow>
                 ))}
@@ -229,6 +281,63 @@ export function ResultsTab({ activeExam }: ResultsTabProps) {
           )}
         </CardContent>
       </Card>
+
+      <Dialog
+        open={pendingDelete !== null}
+        onOpenChange={(open) => {
+          if (!open && !isDeleting) {
+            setPendingDelete(null);
+          }
+        }}
+      >
+        <DialogContent className="border border-border bg-card sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle className="text-base font-semibold text-foreground">
+              Hapus data siswa?
+            </DialogTitle>
+            <DialogDescription>
+              {pendingDelete ? (
+                <>
+                  Nilai milik{" "}
+                  <span className="font-medium text-foreground">
+                    {pendingDelete.student_identifier}
+                  </span>{" "}
+                  (Skor{" "}
+                  <span className="font-mono font-semibold text-foreground tabular-nums">
+                    {formatScore(pendingDelete.score)}
+                  </span>
+                  ) akan dihapus permanen dari rekap ujian ini agar Anda bisa
+                  melakukan koreksi ulang.
+                </>
+              ) : null}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 sm:gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={isDeleting}
+              onClick={() => setPendingDelete(null)}
+              className="h-9 border-border bg-card text-foreground hover:bg-secondary"
+            >
+              Batal
+            </Button>
+            <Button
+              type="button"
+              disabled={isDeleting}
+              onClick={() => void handleConfirmDelete()}
+              className={`h-9 gap-1.5 border border-status-bad/40 bg-status-bad-bg text-status-bad hover:bg-status-bad/20 ${PRESS}`}
+            >
+              {isDeleting ? (
+                <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Trash2 className="size-4" aria-hidden="true" />
+              )}
+              Hapus
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
