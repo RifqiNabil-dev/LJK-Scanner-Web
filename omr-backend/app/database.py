@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import os
 import sqlite3
 from pathlib import Path
@@ -6,6 +7,12 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence
 
 BASE_DIR = Path(os.getenv("OMR_BASE_DIR", "/opt/omr-backend"))
 DB_PATH = BASE_DIR / "data" / "omr.db"
+WIB = timezone(timedelta(hours=7))
+
+
+def now_wib_str() -> str:
+    """Kembalikan waktu saat ini dalam WIB (UTC+7) format SQLite YYYY-MM-DD HH:MM:SS."""
+    return datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def get_turso_config() -> tuple[str, str]:
@@ -89,7 +96,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS workspaces (
                 code TEXT PRIMARY KEY,
                 teacher_name TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                created_at TIMESTAMP DEFAULT (datetime('now', '+7 hours'))
             )
         """)
 
@@ -102,7 +109,7 @@ def init_db() -> None:
                 exam_type TEXT NOT NULL DEFAULT 'omr',
                 answer_key TEXT NOT NULL,
                 rubric_json TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                created_at TIMESTAMP DEFAULT (datetime('now', '+7 hours'))
             )
         """)
 
@@ -128,7 +135,7 @@ def init_db() -> None:
                 ambiguous_count INTEGER NOT NULL,
                 answers_json TEXT NOT NULL,
                 image_path TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                created_at TIMESTAMP DEFAULT (datetime('now', '+7 hours')),
                 FOREIGN KEY (exam_id) REFERENCES exams (id)
             )
         """)

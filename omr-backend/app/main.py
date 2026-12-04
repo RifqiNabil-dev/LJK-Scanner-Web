@@ -24,7 +24,7 @@ from app.ai_grader import (
     is_ai_enabled,
     summarize_ai_grades,
 )
-from app.database import BASE_DIR, get_db, init_db, is_turso_enabled
+from app.database import BASE_DIR, WIB, get_db, init_db, is_turso_enabled, now_wib_str
 from app.feature_align import align_to_template
 from app.image_loader import load_image_from_bytes
 from app.live_sync import live_sync
@@ -351,8 +351,8 @@ def create_workspace(payload: WorkspaceCreate):
             )
 
         db.execute(
-            "INSERT INTO workspaces (code, teacher_name) VALUES (?, ?)",
-            (code, payload.teacher_name),
+            "INSERT INTO workspaces (code, teacher_name, created_at) VALUES (?, ?, ?)",
+            (code, payload.teacher_name, now_wib_str()),
         )
         db.commit()
 
@@ -428,11 +428,13 @@ def create_exam(
         else None
     )
 
+    created_at_wib = now_wib_str()
+
     with get_db() as db:
         inserted = db.fetch_one(
             """
-            INSERT INTO exams (teacher_code, title, class_name, exam_type, answer_key, rubric_json)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO exams (teacher_code, title, class_name, exam_type, answer_key, rubric_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             RETURNING id, created_at
             """,
             (
@@ -442,6 +444,7 @@ def create_exam(
                 exam.exam_type,
                 json.dumps(exam.answer_key),
                 rubric_payload,
+                created_at_wib,
             ),
         )
         db.commit()
@@ -451,7 +454,7 @@ def create_exam(
         "title": exam.title,
         "class_name": exam.class_name,
         "exam_type": exam.exam_type,
-        "created_at": inserted["created_at"] if inserted else datetime.now().isoformat(),
+        "created_at": inserted["created_at"] if inserted else created_at_wib,
         "message": "Ujian berhasil dibuat",
     }
 
@@ -503,7 +506,7 @@ def _process_omr_pipeline(
 
     saved_path_str = ""
     if SAVE_SCAN_IMAGES:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now(WIB).strftime("%Y%m%d_%H%M%S")
         filename = f"exam_{exam_id}_{timestamp}_{uuid.uuid4().hex[:8]}.jpg"
         SCANS_DIR.mkdir(parents=True, exist_ok=True)
         scans_root = SCANS_DIR.resolve()
@@ -518,8 +521,8 @@ def _process_omr_pipeline(
         inserted = db.fetch_one(
             """
             INSERT INTO scan_results
-            (exam_id, student_identifier, score, correct_count, wrong_count, ambiguous_count, answers_json, image_path)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (exam_id, student_identifier, score, correct_count, wrong_count, ambiguous_count, answers_json, image_path, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING id
             """,
             (
@@ -531,6 +534,7 @@ def _process_omr_pipeline(
                 graded["ambiguous_count"],
                 json.dumps(graded["details"]),
                 saved_path_str,
+                now_wib_str(),
             ),
         )
         db.commit()
@@ -726,8 +730,8 @@ def confirm_ai_result(
         inserted = db.fetch_one(
             """
             INSERT INTO scan_results
-            (exam_id, student_identifier, score, correct_count, wrong_count, ambiguous_count, answers_json, image_path)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (exam_id, student_identifier, score, correct_count, wrong_count, ambiguous_count, answers_json, image_path, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING id
             """,
             (
@@ -739,6 +743,7 @@ def confirm_ai_result(
                 summary["ambiguous_count"],
                 json.dumps(summary["items"], ensure_ascii=False),
                 "",
+                now_wib_str(),
             ),
         )
         db.commit()

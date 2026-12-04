@@ -2,12 +2,19 @@ export function formatScore(score: number): string {
   return Number.isInteger(score) ? String(score) : score.toFixed(1);
 }
 
+const SQLITE_NAIVE_TS_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+
 export function formatDateTime(value: string): string {
-  const date = new Date(value);
+  const trimmed = value.trim();
+  const normalized = SQLITE_NAIVE_TS_RE.test(trimmed)
+    ? `${trimmed.replace(" ", "T")}+07:00`
+    : trimmed;
+  const date = new Date(normalized);
   if (Number.isNaN(date.getTime())) {
     return value;
   }
   return date.toLocaleString("id-ID", {
+    timeZone: "Asia/Jakarta",
     day: "2-digit",
     month: "short",
     year: "numeric",
