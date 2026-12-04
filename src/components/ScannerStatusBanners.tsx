@@ -107,10 +107,10 @@ export function ScannerStatusBanners({
                 className="size-4 shrink-0 text-amber-600 dark:text-amber-400"
                 aria-hidden="true"
               />
-              <span>Model Cadangan (AI Studio) Aktif</span>
+              <span>Model Cadangan Aktif</span>
             </DialogTitle>
             <DialogDescription className="pt-1 text-sm leading-relaxed text-muted-foreground">
-              Sesi Gemini App sedang terputus, pemindaian akan menggunakan model cadangan (AI Studio) yang akurasi tulisan tangannya lebih rendah. Tetap lanjutkan?
+              Sesi Gemini App sedang terputus, pemindaian akan menggunakan model cadangan yang akurasi tulisan tangannya lebih rendah. Tetap lanjutkan?
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="mt-2">

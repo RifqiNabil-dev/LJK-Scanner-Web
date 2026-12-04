@@ -549,7 +549,11 @@ class GeminiWebScanner:
             'button[aria-label*="Berhenti" i]',
             'button[mattooltip*="Stop" i]',
             'button[mattooltip*="Hentikan" i]',
+            'button[mattooltip*="Berhenti" i]',
+            'mat-icon[fonticon="stop"]',
+            '[data-mat-icon-name="stop"]',
             '.stop-icon',
+            'button.stop',
         )
         for selector in stop_selectors:
             try:
@@ -561,7 +565,7 @@ class GeminiWebScanner:
         return False
 
     async def _read_latest_response_text(self, selector: str, min_count: int) -> str:
-        """Ambil teks dari respons terbaru AI."""
+        """Ambil teks dari respons terbaru AI (hindari blok proses berpikir)."""
         if self.page is None:
             return ""
 
@@ -585,10 +589,20 @@ class GeminiWebScanner:
                 count = await loc.count()
                 if count >= max(1, min_count):
                     latest = loc.nth(count - 1)
-                    # Prioritaskan isi markdown/teks respons jika ada di dalam <model-response>
+                    # Jika Gemini membungkus JSON di dalam blok <code>, baca langsung agar bebas teks header/tombol
+                    code_blocks = latest.locator("message-content pre code, message-content code-block code, .markdown pre code")
+                    code_count = await code_blocks.count()
+                    if code_count > 0:
+                        for idx in range(code_count - 1, -1, -1):
+                            code_text = (await code_blocks.nth(idx).inner_text() or "").strip()
+                            if "{" in code_text and "}" in code_text:
+                                return code_text
+
+                    # Prioritaskan konten jawaban utama di dalam <message-content> (bukan model-thoughts)
                     for inner_sel in (
-                        ".markdown",
+                        "message-content .markdown",
                         "message-content",
+                        ".markdown",
                         ".response-content",
                     ):
                         inner = latest.locator(inner_sel)
@@ -675,7 +689,7 @@ class GeminiWebScanner:
                     else:
                         last_text = current_text
                         stable_ticks = 0
-                    if stable_ticks >= 2:
+                    if stable_ticks >= 3:
                         return current_text
                 else:
                     if current_text == last_text:
@@ -683,8 +697,8 @@ class GeminiWebScanner:
                     else:
                         last_text = current_text
                         stable_ticks = 0
-                    # Jika tombol Stop sangat cepat hilang, tunggu teks stabil ~1.6 detik
-                    if stable_ticks >= 4:
+                    # Jika tombol Stop sangat cepat hilang, tunggu teks stabil ~2.0 detik
+                    if stable_ticks >= 5:
                         return current_text
 
             await self.page.wait_for_timeout(400)
@@ -697,16 +711,145 @@ class GeminiWebScanner:
         )
 
     @staticmethod
-    def _extract_json_dict(raw_text: str) -> dict[str, Any]:
-        """Ekstrak blok JSON pertama/terluar dari teks respons dan validasi sebagai dict."""
+    def _repair_json_text(candidate: str) -> str:
+        """Perbaiki kesalahan umum JSON dari LLM (trailing comma, kutip tak ter-escape, newline mentah)."""
+        # Normalisasi smart quotes yang kadang keluar di teks Bahasa Indonesia
+        text = (
+            candidate.replace("\u201c", '"')
+            .replace("\u201d", '"')
+            .replace("\u2018", "'")
+            .replace("\u2019", "'")
+        )
+        # Hapus trailing comma sebelum } atau ]
+        text = re.sub(r",\s*([}\]])", r"\1", text)
+
+        out: list[str] = []
+        in_string = False
+        escaped = False
+        n = len(text)
+
+        for i, ch in enumerate(text):
+            if escaped:
+                out.append(ch)
+                escaped = False
+                continue
+
+            if not in_string:
+                if ch == '"':
+                    in_string = True
+                out.append(ch)
+                continue
+
+            # Di dalam string JSON
+            if ch == "\\":
+                out.append(ch)
+                escaped = True
+                continue
+            if ch == "\n":
+                out.append("\\n")
+                continue
+            if ch == "\r":
+                continue
+            if ch == "\t":
+                out.append("\\t")
+                continue
+            if ch == '"':
+                # Periksa karakter non-spasi berikutnya untuk membedakan penutup string vs kutip di dalam teks
+                j = i + 1
+                while j < n and text[j] in " \t\r\n":
+                    j += 1
+                next_ch = text[j] if j < n else ""
+
+                is_closing = False
+                if next_ch in ("", ":", "}", "]"):
+                    is_closing = True
+                elif next_ch == ",":
+                    # Pastikan setelah koma diikuti struktur JSON valid (key baru, objek, angka, atau penutup)
+                    k = j + 1
+                    while k < n and text[k] in " \t\r\n":
+                        k += 1
+                    after_comma = text[k] if k < n else ""
+                    if after_comma in ('"', "{", "[", "}", "]"):
+                        is_closing = True
+
+                if is_closing:
+                    in_string = False
+                    out.append('"')
+                else:
+                    out.append('\\"')
+                continue
+
+            out.append(ch)
+
+        return "".join(out)
+
+    @classmethod
+    def _try_parse_dict(cls, text: str) -> dict[str, Any] | None:
+        cleaned = text.strip()
+        if not cleaned:
+            return None
+        for attempt in (cleaned, cls._repair_json_text(cleaned)):
+            try:
+                parsed = json.loads(attempt)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+        return None
+
+    @classmethod
+    def _extract_json_dict(cls, raw_text: str) -> dict[str, Any]:
+        """Ekstrak blok JSON yang valid dari teks respons (termasuk perbaikan kesalahan sintaks minor)."""
+        # 1. Coba parse langsung keseluruhan teks
+        direct = cls._try_parse_dict(raw_text)
+        if direct is not None:
+            return direct
+
+        # 2. Coba parse dari blok fenced markdown (prioritaskan blok terakhir)
+        fenced_blocks = re.findall(r"```(?:json)?\s*([\s\S]*?)```", raw_text, re.IGNORECASE)
+        for block in reversed(fenced_blocks):
+            parsed = cls._try_parse_dict(block)
+            if parsed is not None:
+                return parsed
+
+        # 3. Coba raw_decode dari setiap '{' (hindari salah potong jika ada teks/blok lain)
+        decoder = json.JSONDecoder()
+        best_dict: dict[str, Any] | None = None
+        for idx, ch in enumerate(raw_text):
+            if ch != "{":
+                continue
+            try:
+                obj, _ = decoder.raw_decode(raw_text, idx)
+                if isinstance(obj, dict):
+                    if "items" in obj:
+                        return obj
+                    best_dict = obj
+            except json.JSONDecodeError:
+                continue
+        if best_dict is not None:
+            return best_dict
+
+        # 4. Fallback regex { ... } terluar + perbaikan JSON otomatis
         match = _JSON_OBJECT_RE.search(raw_text)
         if not match:
             raise ValueError(
                 "Respons Gemini Web tidak mengandung objek JSON yang valid."
             )
+
+        candidate = match.group(0)
+        repaired_parsed = cls._try_parse_dict(candidate)
+        if repaired_parsed is not None:
+            return repaired_parsed
+
         try:
-            parsed = json.loads(match.group(0))
+            parsed = json.loads(candidate)
         except json.JSONDecodeError as exc:
+            snippet = candidate[max(0, exc.pos - 80) : exc.pos + 80].replace("\n", "\\n")
+            logger.warning(
+                "Potongan JSON gagal parse di sekitar char %d: %s",
+                exc.pos,
+                snippet,
+            )
             raise ValueError(f"Gagal mem-parsing JSON dari Gemini Web: {exc}") from exc
 
         if not isinstance(parsed, dict):

@@ -334,7 +334,8 @@ def build_extract_key_prompt(include_json_schema: bool = False) -> str:
             f"{SYSTEM_KEY_INSTRUCTION}\n\n"
             f"{prompt}\n\n"
             "ATURAN OUTPUT WAJIB: Kembalikan HANYA JSON mentah yang valid tanpa blok markdown ```json "
-            "dan tanpa teks pengantar/penutup, dengan struktur persis berikut:\n"
+            "dan tanpa teks pengantar/penutup. Jika di dalam teks ada tanda kutip ganda, "
+            "ganti dengan kutip tunggal (') atau escape sebagai \\\" agar JSON valid. Struktur persis:\n"
             "{\n"
             '  "detected_subject": "string (kosongkan jika tidak ada)",\n'
             '  "items": [\n'
@@ -584,7 +585,8 @@ def build_grading_prompt(
             f"{SYSTEM_GRADING_INSTRUCTION}\n\n"
             f"{prompt}\n\n"
             "ATURAN OUTPUT WAJIB: Kembalikan HANYA JSON mentah yang valid tanpa blok markdown ```json "
-            "dan tanpa teks pengantar/penutup, dengan struktur persis berikut:\n"
+            "dan tanpa teks pengantar/penutup. Jika di dalam teks ada tanda kutip ganda, "
+            "ganti dengan kutip tunggal (') atau escape sebagai \\\" agar JSON valid. Struktur persis:\n"
             "{\n"
             '  "detected_student_name": "string (kosongkan jika tidak ada)",\n'
             '  "detected_student_number": "string (kosongkan jika tidak ada)",\n'

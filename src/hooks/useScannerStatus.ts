@@ -117,7 +117,7 @@ export function useScannerStatus(): ScannerStatusController {
 
         if (!wasFallback) {
           toast.warning(
-            `${contextLabel} diproses dengan model cadangan AI Studio — periksa kembali hasil bacaan tulisan tangan.`
+            `${contextLabel} diproses dengan model cadangan — periksa kembali hasil bacaan tulisan tangan.`
           );
         }
       } else if (meta.is_fallback === false) {
