@@ -14,14 +14,21 @@ logger = logging.getLogger("omr-backend")
 GEMINI_APP_URL = "https://gemini.google.com/app"
 DEFAULT_PROFILE_DIR = "/opt/gemini-profile"
 DEFAULT_MAX_SCANS_PER_SESSION = 12
-RESPONSE_TIMEOUT_SECONDS = 60.0
+DEFAULT_RESPONSE_TIMEOUT_SECONDS = 120
 CHROME_CRASH_LOCK_FILES = ("SingletonLock", "SingletonSocket", "SingletonCookie")
 
 ScanType = Literal["answer_key", "student"]
 
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 _SIGN_IN_TEXT_RE = re.compile(r"^\s*(sign\s*in|log\s*in|masuk)\s*$", re.IGNORECASE)
-_LOW_MODE_RE = re.compile(r"\blow\b", re.IGNORECASE)
+_MODE_PILL_RE = re.compile(
+    r"\b(hydrogen|otomatis|auto|low|rendah|neon|carbon|pro|flash|thinking|fast)\b",
+    re.IGNORECASE,
+)
+_SUBMENU_TRIGGER_RE = re.compile(
+    r"(tingkat\s+penalaran|thinking\s+level|reasoning\s+(level|effort))",
+    re.IGNORECASE,
+)
 
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
@@ -78,6 +85,13 @@ class GeminiWebScanner:
             max(1, max_scans_per_session)
             if max_scans_per_session is not None
             else _env_int("GEMINI_MAX_SCANS_PER_SESSION", DEFAULT_MAX_SCANS_PER_SESSION)
+        )
+        self.response_timeout_seconds = float(
+            _env_int(
+                "GEMINI_WEB_TIMEOUT_SECONDS",
+                DEFAULT_RESPONSE_TIMEOUT_SECONDS,
+                minimum=30,
+            )
         )
 
         self.playwright: Any = None
@@ -333,11 +347,11 @@ class GeminiWebScanner:
                 break
 
     async def _select_thinking_mode(self, thinking_mode: str = "Medium") -> None:
-        """Ubah mode berpikir dari bawaan 'Low' ke target thinking_mode secara aman."""
+        """Ubah tingkat penalaran (mis. Hydrogen -> Tingkat penalaran -> Menengah/Medium) secara aman."""
         if self.page is None:
             return
         try:
-            # Tunggu sejenak agar toolbar input selesai dirender
+            # Tunggu kotak input & tombol pemilih model (dirender asinkron setelah halaman terbuka)
             try:
                 await self.page.locator('div[contenteditable="true"]').first.wait_for(
                     state="visible",
@@ -346,53 +360,148 @@ class GeminiWebScanner:
             except Exception:
                 pass
 
-            mode_trigger = None
             trigger_candidates = (
-                self.page.get_by_role("button", name=_LOW_MODE_RE),
+                self.page.locator("bard-mode-switcher button"),
+                self.page.locator('[data-test-id*="bard-mode" i]'),
+                self.page.locator('[data-test-id*="mode-switcher" i] button'),
+                self.page.locator('button:has-text("Hydrogen")'),
+                self.page.locator('[role="button"]:has-text("Hydrogen")'),
+                self.page.locator('button:has-text("Otomatis")'),
+                self.page.locator('button:has-text("Auto")'),
+                self.page.get_by_role("button", name=_MODE_PILL_RE),
+                self.page.locator('[aria-haspopup="menu"]:has-text("Hydrogen")'),
                 self.page.locator('[aria-haspopup="menu"]:has-text("Low")'),
-                self.page.locator('[aria-haspopup="listbox"]:has-text("Low")'),
-                self.page.locator('button:has-text("Low")'),
+                self.page.locator('[aria-haspopup="menu"]:has-text("Rendah")'),
             )
-            for candidate in trigger_candidates:
+
+            mode_trigger = None
+            wait_deadline = time.monotonic() + 5.0
+            while time.monotonic() < wait_deadline and mode_trigger is None:
+                for candidate in trigger_candidates:
+                    try:
+                        if await candidate.count() > 0 and await candidate.first.is_visible():
+                            mode_trigger = candidate.first
+                            break
+                    except Exception:
+                        continue
+                if mode_trigger is None:
+                    await self.page.wait_for_timeout(250)
+
+            if mode_trigger is None:
                 try:
-                    if await candidate.count() > 0 and await candidate.first.is_visible():
-                        mode_trigger = candidate.first
+                    visible_btns = await self.page.evaluate(
+                        """() => Array.from(document.querySelectorAll('button, [role="button"]'))
+                            .filter(el => el.offsetParent !== null)
+                            .map(el => (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' '))
+                            .filter(Boolean)
+                            .slice(0, 20)"""
+                    )
+                except Exception:
+                    visible_btns = []
+                logger.warning(
+                    "Dropdown mode berpikir tidak ditemukan; tombol terlihat: %s",
+                    visible_btns,
+                )
+                return
+
+            trigger_label = ""
+            try:
+                trigger_label = " ".join((await mode_trigger.inner_text() or "").split())
+            except Exception:
+                pass
+
+            mode_lower = thinking_mode.strip().lower()
+            if mode_lower == "medium":
+                target_pattern = r"\b(menengah|medium|sedang)\b"
+                target_texts = ("Menengah", "Medium", "Sedang")
+            elif mode_lower == "high":
+                target_pattern = r"\b(tinggi|high)\b"
+                target_texts = ("Tinggi", "High")
+            elif mode_lower == "low":
+                target_pattern = r"\b(rendah|low)\b"
+                target_texts = ("Rendah", "Low")
+            else:
+                target_pattern = rf"\b{re.escape(thinking_mode)}\b"
+                target_texts = (thinking_mode,)
+            target_re = re.compile(target_pattern, re.IGNORECASE)
+
+            await mode_trigger.click(timeout=5_000)
+            await self.page.wait_for_timeout(450)
+
+            # Tahap 2: jika ada submenu "Tingkat penalaran" / "Thinking level", buka submenunya dulu
+            overlay = self.page.locator(".cdk-overlay-container")
+            submenu_candidates = (
+                overlay.get_by_role("menuitem", name=_SUBMENU_TRIGGER_RE),
+                overlay.get_by_role("button", name=_SUBMENU_TRIGGER_RE),
+                overlay.locator('button:has-text("Tingkat penalaran")'),
+                overlay.locator('[role="menuitem"]:has-text("Tingkat penalaran")'),
+                overlay.locator('button:has-text("Thinking level")'),
+                overlay.locator('button:has-text("Reasoning level")'),
+                overlay.locator(':text("Tingkat penalaran")'),
+            )
+            for sub_cand in submenu_candidates:
+                try:
+                    if await sub_cand.count() > 0 and await sub_cand.first.is_visible():
+                        await sub_cand.first.hover(timeout=3_000)
+                        await self.page.wait_for_timeout(350)
+                        # Jika hover belum membuka submenu, klik langsung item submenu
+                        if await overlay.locator(':text("Menengah"), :text("Medium")').count() == 0:
+                            await sub_cand.first.click(timeout=3_000)
+                            await self.page.wait_for_timeout(350)
                         break
                 except Exception:
                     continue
 
-            if mode_trigger is None:
-                logger.debug(
-                    "Dropdown mode berpikir 'Low' tidak ditemukan; lanjutkan dengan mode aktif."
+            # Tahap 3: pilih opsi "Menengah" / "Medium"
+            option_candidates = [
+                overlay.get_by_role("menuitem", name=target_re),
+                overlay.get_by_role("menuitemradio", name=target_re),
+                overlay.get_by_role("option", name=target_re),
+                overlay.get_by_role("button", name=target_re),
+            ]
+            for label in target_texts:
+                option_candidates.extend(
+                    [
+                        overlay.locator(f'button:has-text("{label}")'),
+                        overlay.locator(f'[role="menuitem"]:has-text("{label}")'),
+                        overlay.locator(f'[role="menuitemradio"]:has-text("{label}")'),
+                        overlay.locator(f':text("{label}")'),
+                    ]
                 )
-                return
 
-            await mode_trigger.click(timeout=5_000)
-            await self.page.wait_for_timeout(350)
-
-            target_re = re.compile(rf"\b{re.escape(thinking_mode)}\b", re.IGNORECASE)
-            option_candidates = (
-                self.page.get_by_role("menuitem", name=target_re),
-                self.page.get_by_role("menuitemradio", name=target_re),
-                self.page.get_by_role("option", name=target_re),
-                self.page.locator(f'button:has-text("{thinking_mode}")'),
-                self.page.locator(f'[role="menu"] :text("{thinking_mode}")'),
-            )
             for option in option_candidates:
                 try:
                     if await option.count() > 0 and await option.first.is_visible():
                         await option.first.click(timeout=5_000)
-                        await self.page.wait_for_timeout(250)
-                        logger.info("Mode berpikir Gemini Web disetel ke '%s'.", thinking_mode)
+                        await self.page.wait_for_timeout(300)
+                        await self._dismiss_overlays()
+                        logger.info(
+                            "Mode berpikir Gemini Web disetel ke '%s' (trigger='%s').",
+                            thinking_mode,
+                            trigger_label,
+                        )
                         return
                 except Exception:
                     continue
 
+            try:
+                overlay_items = await self.page.evaluate(
+                    """() => Array.from(document.querySelectorAll('.cdk-overlay-container button, .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="option"]'))
+                        .filter(el => el.offsetParent !== null)
+                        .map(el => (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' '))
+                        .filter(Boolean)
+                        .slice(0, 15)"""
+                )
+            except Exception:
+                overlay_items = []
+
             # Tutup menu jika opsi target tidak ditemukan agar tidak menghalangi input
             await self._dismiss_overlays()
             logger.warning(
-                "Opsi mode berpikir '%s' tidak ditemukan di menu dropdown.",
+                "Opsi mode berpikir '%s' tidak ditemukan (trigger='%s', isi menu=%s).",
                 thinking_mode,
+                trigger_label,
+                overlay_items,
             )
         except Exception as exc:
             await self._dismiss_overlays()
@@ -550,10 +659,7 @@ class GeminiWebScanner:
             'button[mattooltip*="Stop" i]',
             'button[mattooltip*="Hentikan" i]',
             'button[mattooltip*="Berhenti" i]',
-            'mat-icon[fonticon="stop"]',
-            '[data-mat-icon-name="stop"]',
-            '.stop-icon',
-            'button.stop',
+            'button.send-button.stop',
         )
         for selector in stop_selectors:
             try:
@@ -622,11 +728,16 @@ class GeminiWebScanner:
         prompt: str,
         prev_selector: str,
         prev_count: int,
-        timeout_seconds: float = RESPONSE_TIMEOUT_SECONDS,
+        timeout_seconds: float | None = None,
     ) -> str:
         """Isi kotak input Gemini, tekan Enter, dan tunggu respons hingga selesai."""
         if self.page is None:
             raise RuntimeError("Tab browser Gemini Web tidak tersedia.")
+        effective_timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else self.response_timeout_seconds
+        )
 
         await self._dismiss_overlays()
         editor = self.page.locator(
@@ -659,7 +770,7 @@ class GeminiWebScanner:
                 except Exception:
                     continue
 
-        deadline = time.monotonic() + timeout_seconds
+        deadline = time.monotonic() + effective_timeout
         saw_generation = False
         last_text = ""
         stable_ticks = 0
@@ -673,41 +784,42 @@ class GeminiWebScanner:
                 )
 
             generating = await self._is_generating()
-            if generating:
-                saw_generation = True
-                stable_ticks = 0
-                await self.page.wait_for_timeout(400)
-                continue
-
             current_text = await self._read_latest_response_text(
                 prev_selector, expected_min_count
             )
+
             if current_text:
-                if saw_generation:
-                    if current_text == last_text:
-                        stable_ticks += 1
-                    else:
-                        last_text = current_text
-                        stable_ticks = 0
-                    if stable_ticks >= 3:
-                        return current_text
+                if current_text == last_text:
+                    stable_ticks += 1
                 else:
-                    if current_text == last_text:
-                        stable_ticks += 1
-                    else:
-                        last_text = current_text
-                        stable_ticks = 0
-                    # Jika tombol Stop sangat cepat hilang, tunggu teks stabil ~2.0 detik
-                    if stable_ticks >= 5:
-                        return current_text
+                    last_text = current_text
+                    stable_ticks = 0
+
+            if generating:
+                saw_generation = True
+                # Pengaman: jika selector Stop false-positive tapi JSON lengkap sudah stabil >= 8 detik
+                if (
+                    current_text
+                    and stable_ticks >= 20
+                    and self._try_parse_dict(current_text) is not None
+                ):
+                    return current_text
+                await self.page.wait_for_timeout(400)
+                continue
+
+            if current_text:
+                if saw_generation and stable_ticks >= 3:
+                    return current_text
+                if not saw_generation and stable_ticks >= 5:
+                    return current_text
 
             await self.page.wait_for_timeout(400)
 
-        if last_text and not await self._is_generating():
+        if last_text and self._try_parse_dict(last_text) is not None:
             return last_text
 
         raise TimeoutError(
-            f"Timeout menunggu respons Gemini Web lebih dari {int(timeout_seconds)} detik."
+            f"Timeout menunggu respons Gemini Web lebih dari {int(effective_timeout)} detik."
         )
 
     @staticmethod
@@ -899,7 +1011,7 @@ class GeminiWebScanner:
                     enforced_prompt,
                     prev_selector=prev_selector,
                     prev_count=prev_count,
-                    timeout_seconds=RESPONSE_TIMEOUT_SECONDS,
+                    timeout_seconds=self.response_timeout_seconds,
                 )
                 result = self._extract_json_dict(raw_response)
 
