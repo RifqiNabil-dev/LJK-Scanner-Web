@@ -587,7 +587,8 @@ def build_grading_prompt(
         )
 
     intro_line = (
-        "Tolong bantu saya sebagai guru memeriksa jawaban soal pada foto lembar latihan berikut sesuai rubrik penilaian.\n"
+        "Tolong bantu saya sebagai guru memeriksa jawaban soal pada foto lembar latihan berikut. "
+        "Nilai murni berdasarkan kecocokan isi jawaban siswa dengan rubrik penilaian.\n"
         if include_json_schema
         else "Kamu adalah asisten guru Indonesia yang teliti mengoreksi foto lembar jawaban siswa tulisan tangan.\n"
     )
@@ -691,12 +692,15 @@ def normalize_graded_draft(
     else:
         raw = raw_input
 
-    clean_items: List[AiGradedItem] = []
+    graded_by_number: dict[str, AiGradedItem] = {}
     for item in raw.items:
         num = item.number.strip()[:16]
-        if not num:
+        if not num or num in graded_by_number:
             continue
         ref = rubric_lookup.get(num)
+        # Tolak nomor soal fiktif/injeksi di luar rubrik resmi ujian
+        if rubric and ref is None:
+            continue
         max_pts = ref.max_points if ref else max(0.5, min(float(item.max_points or 1.0), 100.0))
 
         if ref is not None and ref.section in ("pg", "pg_kompleks"):
@@ -706,36 +710,54 @@ def normalize_graded_draft(
                 ai_status=item.status,
                 ai_reason=item.reason,
             )
-            clean_items.append(
-                AiGradedItem(
-                    number=num,
-                    section=ref.section,
-                    expected_answer=ref.expected_answer.strip()[:1000],
-                    student_answer=student_ans[:1500],
-                    points_awarded=awarded,
-                    max_points=max_pts,
-                    status=status,
-                    reason=reason[:400],
-                )
+            graded_by_number[num] = AiGradedItem(
+                number=num,
+                section=ref.section,
+                expected_answer=ref.expected_answer.strip()[:1000],
+                student_answer=student_ans[:1500],
+                points_awarded=awarded,
+                max_points=max_pts,
+                status=status,
+                reason=reason[:400],
             )
             continue
 
         awarded = max(0.0, min(round(float(item.points_awarded or 0.0), 2), max_pts))
-        clean_items.append(
-            AiGradedItem(
-                number=num,
-                section=ref.section if ref else item.section,
-                expected_answer=(ref.expected_answer if ref else item.expected_answer).strip()[:1000],
-                student_answer=item.student_answer.strip()[:1500],
-                points_awarded=awarded,
-                max_points=max_pts,
-                status=item.status,
-                reason=item.reason.strip()[:400],
-            )
+        graded_by_number[num] = AiGradedItem(
+            number=num,
+            section=ref.section if ref else item.section,
+            expected_answer=(ref.expected_answer if ref else item.expected_answer).strip()[:1000],
+            student_answer=item.student_answer.strip()[:1500],
+            points_awarded=awarded,
+            max_points=max_pts,
+            status=item.status,
+            reason=item.reason.strip()[:400],
         )
 
-    if rubric and not clean_items:
-        raise ValueError("AI tidak mengembalikan rincian nilai soal yang sesuai rubrik.")
+    if rubric:
+        if not graded_by_number:
+            raise ValueError("AI tidak mengembalikan rincian nilai soal yang sesuai rubrik.")
+        # Susun persis sesuai urutan rubrik resmi; lengkapi nomor yang terlewat sebagai BLANK
+        clean_items: List[AiGradedItem] = []
+        for ref in rubric:
+            existing = graded_by_number.get(ref.number)
+            if existing is not None:
+                clean_items.append(existing)
+            else:
+                clean_items.append(
+                    AiGradedItem(
+                        number=ref.number,
+                        section=ref.section,
+                        expected_answer=ref.expected_answer.strip()[:1000],
+                        student_answer="",
+                        points_awarded=0.0,
+                        max_points=ref.max_points,
+                        status="BLANK",
+                        reason="Tidak terdeteksi pada hasil pemindaian.",
+                    )
+                )
+    else:
+        clean_items = list(graded_by_number.values())
 
     return AiScanDraftModel(
         detected_student_name=raw.detected_student_name.strip()[:120],
@@ -831,8 +853,16 @@ def summarize_ai_grades(
     wrong_count = 0
     ambiguous_count = 0
 
+    seen_numbers: set[str] = set()
     for item in items:
-        rubric_ref = rubric_lookup.get(item.number) if rubric_lookup else None
+        num = item.number.strip()
+        if not num or num in seen_numbers:
+            continue
+        rubric_ref = rubric_lookup.get(num) if rubric_lookup else None
+        # Tolak item fiktif di luar rubrik resmi ujian
+        if rubric_lookup and rubric_ref is None:
+            continue
+        seen_numbers.add(num)
         max_pts = rubric_ref.max_points if rubric_ref else item.max_points
         expected = rubric_ref.expected_answer if rubric_ref else item.expected_answer
         section = rubric_ref.section if rubric_ref else item.section
@@ -859,7 +889,7 @@ def summarize_ai_grades(
 
         normalized_items.append(
             {
-                "number": item.number,
+                "number": num,
                 "section": section,
                 "expected_answer": expected,
                 "student_answer": item.student_answer.strip(),
@@ -869,6 +899,26 @@ def summarize_ai_grades(
                 "reason": item.reason.strip(),
             }
         )
+
+    # Pastikan nomor rubrik yang tidak dikirim tetap dihitung sebagai BLANK agar skor tidak bisa dimanipulasi
+    if rubric_lookup:
+        for ref_num, rubric_ref in rubric_lookup.items():
+            if ref_num in seen_numbers:
+                continue
+            max_total_points += float(rubric_ref.max_points)
+            wrong_count += 1
+            normalized_items.append(
+                {
+                    "number": ref_num,
+                    "section": rubric_ref.section,
+                    "expected_answer": rubric_ref.expected_answer,
+                    "student_answer": "",
+                    "points_awarded": 0.0,
+                    "max_points": float(rubric_ref.max_points),
+                    "status": "BLANK",
+                    "reason": "Tidak dijawab.",
+                }
+            )
 
     score = (
         round((total_points / max_total_points) * 100.0, 2)

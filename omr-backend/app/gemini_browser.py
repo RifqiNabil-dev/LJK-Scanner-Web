@@ -18,11 +18,17 @@ DEFAULT_RESPONSE_TIMEOUT_SECONDS = 120
 DEFAULT_MEDIUM_TIMEOUT_SECONDS = 90
 DEFAULT_MEDIUM_FIRST_JSON_TIMEOUT_SECONDS = 50
 DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_QUEUE_TIMEOUT_SECONDS = 15
+DEFAULT_MAX_QUEUE_WAITERS = 3
 CHROME_CRASH_LOCK_FILES = ("SingletonLock", "SingletonSocket", "SingletonCookie")
 
 ScanType = Literal["answer_key", "student"]
 
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
+_SECRET_REDACT_RE = re.compile(
+    r"(bot\d+:[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+|/tmp/ljk_[^\s'\"`]+)",
+    re.IGNORECASE,
+)
 _SIGN_IN_TEXT_RE = re.compile(r"^\s*(sign\s*in|log\s*in|masuk)\s*$", re.IGNORECASE)
 _MODE_PILL_RE = re.compile(
     r"\b(hydrogen|otomatis|auto|low|rendah|neon|carbon|pro|flash|thinking|fast)\b",
@@ -60,14 +66,17 @@ async def send_telegram_alert(message: str) -> bool:
             resp = await client.post(url, json=payload)
             if resp.status_code >= 400:
                 logger.warning(
-                    "Gagal mengirim notifikasi Telegram (HTTP %s): %s",
+                    "Gagal mengirim notifikasi Telegram (HTTP %s).",
                     resp.status_code,
-                    resp.text[:200],
                 )
                 return False
         return True
     except Exception as exc:
-        logger.warning("Kesalahan jaringan saat mengirim notifikasi Telegram: %s", exc)
+        # Jangan mencetak str(exc) karena httpx dapat menyertakan URL berisi TELEGRAM_BOT_TOKEN
+        logger.warning(
+            "Kesalahan jaringan saat mengirim notifikasi Telegram (%s).",
+            type(exc).__name__,
+        )
         return False
 
 
@@ -115,6 +124,18 @@ class GeminiWebScanner:
             DEFAULT_MAX_ATTEMPTS,
             minimum=1,
         )
+        self.queue_timeout_seconds = float(
+            _env_int(
+                "GEMINI_QUEUE_TIMEOUT_SECONDS",
+                DEFAULT_QUEUE_TIMEOUT_SECONDS,
+                minimum=3,
+            )
+        )
+        self.max_queue_waiters = _env_int(
+            "GEMINI_MAX_QUEUE_WAITERS",
+            DEFAULT_MAX_QUEUE_WAITERS,
+            minimum=1,
+        )
         self.thinking_mode = (
             os.getenv("GEMINI_THINKING_MODE", "Medium").strip() or "Medium"
         )
@@ -125,10 +146,21 @@ class GeminiWebScanner:
         self.page: Any = None
 
         self.lock = asyncio.Lock()
+        self._waiting_count: int = 0
         self.is_logged_in: bool = False
         self.fallback_alert_sent: bool = False
         self.student_scan_count: int = 0
         self.force_new_chat: bool = True
+        self.active_session_key: str | None = None
+
+    @property
+    def is_browser_healthy(self) -> bool:
+        """True hanya jika sesi login valid DAN tab browser persisten masih terbuka."""
+        return bool(
+            self.is_logged_in
+            and self.page is not None
+            and not self.page.is_closed()
+        )
 
     def _cleanup_crash_locks(self) -> None:
         """Hapus file sisa crash Chrome agar profil persisten bisa start ulang pasca mati listrik."""
@@ -214,10 +246,12 @@ class GeminiWebScanner:
                     logger.warning("Kesalahan saat menghentikan Playwright: %s", exc)
                 self.playwright = None
             self.is_logged_in = False
+            self.active_session_key = None
 
     async def notify_fallback(self, reason: str) -> None:
         """Kirim peringatan Telegram 1x (anti-spam) saat sistem beralih ke fallback AI Studio."""
-        clean_reason = " ".join(reason.strip().split())[:280] or "Kesalahan tidak diketahui"
+        redacted = _SECRET_REDACT_RE.sub("[REDACTED]", reason.strip())
+        clean_reason = " ".join(redacted.split())[:240] or "Kesalahan tidak diketahui"
         if self.fallback_alert_sent:
             logger.info(
                 "Fallback AI Studio aktif (notifikasi Telegram sudah dikirim sebelumnya): %s",
@@ -997,7 +1031,7 @@ class GeminiWebScanner:
                     tailText: (document.body.innerText || '').trim().slice(-240).replace(/\\s+/g, ' ')
                 })"""
             )
-            await self.page.screenshot(path="/tmp/gemini_timeout.png")
+            await self._save_debug_screenshot_if_enabled()
         except Exception:
             still_generating = None
             dom_diag = {}
@@ -1334,6 +1368,30 @@ class GeminiWebScanner:
             raise ValueError("JSON dari Gemini Web harus berupa objek (dictionary).")
         return parsed
 
+    async def _save_debug_screenshot_if_enabled(self) -> None:
+        """Simpan screenshot diagnostik hanya jika DEBUG_GEMINI_SCREENSHOT=true di direktori privat (0600)."""
+        if self.page is None or self.page.is_closed():
+            return
+        debug_enabled = os.getenv("DEBUG_GEMINI_SCREENSHOT", "false").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if not debug_enabled:
+            return
+        debug_dir = Path(os.getenv("OMR_BASE_DIR", "/opt/omr-backend")) / "storage" / "debug"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(debug_dir, 0o700)
+        except OSError:
+            pass
+        shot_path = debug_dir / "gemini_timeout.png"
+        await self.page.screenshot(path=str(shot_path))
+        try:
+            os.chmod(shot_path, 0o600)
+        except OSError:
+            pass
+
     async def _execute_single_scan(
         self,
         image_path: str,
@@ -1357,9 +1415,12 @@ class GeminiWebScanner:
         image_path: str,
         prompt: str,
         scan_type: ScanType = "student",
+        session_key: str | None = None,
     ) -> dict[str, Any]:
-        """Pindai gambar via Gemini Web dengan antrean lock, manajemen sesi, dan auto-downgrade Medium -> Low jika macet."""
+        """Pindai gambar via Gemini Web dengan antrean lock terbatas, isolasi sesi per ujian, dan retry di Medium."""
         if self.page is None or self.page.is_closed():
+            self.is_logged_in = False
+            self.active_session_key = None
             raise RuntimeError("Browser Gemini Web belum aktif atau telah tertutup.")
 
         enforced_prompt = prompt.strip()
@@ -1370,18 +1431,52 @@ class GeminiWebScanner:
                 "tanpa blok markdown ```json dan tanpa teks tambahan apa pun."
             )
 
-        async with self.lock:
+        if self._waiting_count >= self.max_queue_waiters:
+            raise TimeoutError(
+                "Antrean browser Gemini Web sedang penuh; beralih ke model cadangan."
+            )
+
+        self._waiting_count += 1
+        acquired = False
+        try:
             try:
+                await asyncio.wait_for(
+                    self.lock.acquire(),
+                    timeout=self.queue_timeout_seconds,
+                )
+                acquired = True
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(
+                    f"Antrean browser Gemini Web sibuk lebih dari {int(self.queue_timeout_seconds)} detik."
+                ) from exc
+        finally:
+            self._waiting_count = max(0, self._waiting_count - 1)
+
+        try:
+            try:
+                if self.page is None or self.page.is_closed():
+                    self.is_logged_in = False
+                    self.active_session_key = None
+                    raise RuntimeError("Browser Gemini Web belum aktif atau telah tertutup.")
+
                 current_url = (self.page.url or "").lower()
+                session_changed = (
+                    session_key is not None
+                    and session_key != self.active_session_key
+                )
                 needs_fresh_chat = (
                     scan_type == "answer_key"
                     or self.force_new_chat
                     or self.student_scan_count >= self.max_scans_per_session
+                    or session_changed
                     or "gemini.google.com" not in current_url
                 )
 
                 if needs_fresh_chat:
                     await self._start_fresh_chat(thinking_mode=self.thinking_mode)
+                    self.active_session_key = (
+                        session_key if scan_type == "student" else None
+                    )
                 else:
                     logged_in = await self._check_logged_in(navigate_if_blank=False)
                     if not logged_in:
@@ -1433,6 +1528,9 @@ class GeminiWebScanner:
                                 continue
 
                         await self._start_fresh_chat(thinking_mode=self.thinking_mode)
+                        self.active_session_key = (
+                            session_key if scan_type == "student" else None
+                        )
 
                     try:
                         result = await self._execute_single_scan(
@@ -1454,14 +1552,20 @@ class GeminiWebScanner:
 
                 if scan_type == "student":
                     self.student_scan_count += 1
+                    self.active_session_key = session_key
                 self.is_logged_in = True
                 self.fallback_alert_sent = False
                 return result
             except Exception:
                 # Reset chat pada scan berikutnya agar tidak menyisakan state/gambar menggantung
                 self.force_new_chat = True
+                self.active_session_key = None
                 raise
             finally:
                 if scan_type == "answer_key":
                     self.force_new_chat = True
                     self.student_scan_count = 0
+                    self.active_session_key = None
+        finally:
+            if acquired:
+                self.lock.release()

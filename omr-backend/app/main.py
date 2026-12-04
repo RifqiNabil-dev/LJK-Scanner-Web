@@ -110,10 +110,23 @@ def cleanup_old_scan_images(max_age_days: int = SCAN_IMAGE_RETENTION_DAYS) -> No
             pass
 
 
+def cleanup_stale_temp_scan_files() -> None:
+    """Bersihkan residu file sementara ljk_*.jpg di temp dir pasca crash/mati listrik."""
+    temp_root = Path(tempfile.gettempdir())
+    for pattern in ("ljk_answer_key_*.jpg", "ljk_student_*.jpg"):
+        for item in temp_root.glob(pattern):
+            try:
+                if item.is_file() and not item.is_symlink():
+                    item.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global gemini_web_scanner
     init_db()
+    cleanup_stale_temp_scan_files()
     if SAVE_SCAN_IMAGES:
         SCANS_DIR.mkdir(parents=True, exist_ok=True)
         cleanup_old_scan_images()
@@ -362,13 +375,19 @@ def health_check():
     return {"status": "online"}
 
 
-@app.get("/scanner/status")
-@app.get("/api/scanner/status")
+@app.get(
+    "/scanner/status",
+    dependencies=[Depends(limit_requests("scanner_status", max_requests=60, window_seconds=60))],
+)
+@app.get(
+    "/api/scanner/status",
+    dependencies=[Depends(limit_requests("scanner_status", max_requests=60, window_seconds=60))],
+)
 def get_scanner_status():
     web_logged_in = bool(
         USE_GEMINI_WEB
         and gemini_web_scanner is not None
-        and gemini_web_scanner.is_logged_in
+        and gemini_web_scanner.is_browser_healthy
     )
     if web_logged_in:
         return {
@@ -400,6 +419,7 @@ async def _scan_via_gemini_web(
     jpeg_bytes: bytes,
     prompt: str,
     scan_type: ScanType,
+    session_key: str | None = None,
 ) -> dict:
     if gemini_web_scanner is None:
         raise RuntimeError("GeminiWebScanner tidak aktif di server.")
@@ -415,6 +435,7 @@ async def _scan_via_gemini_web(
             image_path=tmp_path,
             prompt=prompt,
             scan_type=scan_type,
+            session_key=session_key,
         )
     finally:
         if tmp_path:
@@ -497,7 +518,7 @@ def verify_workspace(code: str):
 async def ai_extract_key(
     response: Response,
     file: UploadFile = File(...),
-    _teacher_code: str = Depends(enforce_ai_budget),
+    teacher_code: str = Depends(require_workspace),
 ):
     if not _is_any_ai_engine_configured():
         raise HTTPException(
@@ -516,6 +537,10 @@ async def ai_extract_key(
             status_code=500,
             detail="Gagal membaca format foto kunci jawaban. Coba foto ulang.",
         ) from exc
+    finally:
+        del file_bytes
+
+    enforce_ai_budget(teacher_code)
 
     engine_used = "ai_studio"
     is_fallback = False
@@ -778,7 +803,7 @@ async def scan_ai_sheet(
     response: Response,
     student_identifier: str = Form(""),
     file: UploadFile = File(...),
-    teacher_code: str = Depends(enforce_ai_budget),
+    teacher_code: str = Depends(require_workspace),
 ):
     if not _is_any_ai_engine_configured():
         raise HTTPException(
@@ -817,6 +842,10 @@ async def scan_ai_sheet(
             status_code=500,
             detail="Gagal membaca format foto lembar jawaban. Coba foto ulang.",
         ) from exc
+    finally:
+        del file_bytes
+
+    enforce_ai_budget(teacher_code)
 
     engine_used = "ai_studio"
     is_fallback = False
@@ -839,7 +868,10 @@ async def scan_ai_sheet(
                 skip_header_identity=header_task is not None,
             )
             raw_web = await _scan_via_gemini_web(
-                ai_jpeg_bytes, web_prompt, scan_type="student"
+                ai_jpeg_bytes,
+                web_prompt,
+                scan_type="student",
+                session_key=f"{teacher_code}:{exam_id}",
             )
             draft = normalize_graded_draft(raw_web, rubric)
             engine_used = "gemini_web"
