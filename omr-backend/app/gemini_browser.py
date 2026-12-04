@@ -187,7 +187,7 @@ class GeminiWebScanner:
 
         self.fallback_alert_sent = True
         message = (
-            "⚠️ [Ruang Koreksi] Beralih ke Model Cadangan (Google AI Studio)\n\n"
+            "⚠️ [Ruang Koreksi] Beralih ke Model Cadangan\n\n"
             f"Alasan: {clean_reason}\n"
             "Pemindaian sementara menggunakan Google AI Studio (akurasi tulisan tangan lebih rendah dari Gemini App)."
         )
@@ -275,6 +275,63 @@ class GeminiWebScanner:
             await self.notify_fallback(f"Gagal memeriksa sesi Gemini Web: {exc}")
             return False
 
+    async def _dismiss_overlays(self) -> None:
+        """Tutup overlay/backdrop Angular CDK (menu unggah, popup sambutan, dropdown) yang menghalangi klik."""
+        if self.page is None or self.page.is_closed():
+            return
+
+        backdrop = self.page.locator(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing")
+        for _ in range(3):
+            try:
+                if await backdrop.count() == 0 or not await backdrop.first.is_visible():
+                    return
+            except Exception:
+                return
+
+            # 1. Tutup menu/dropdown dengan Escape
+            try:
+                await self.page.keyboard.press("Escape")
+                await self.page.wait_for_timeout(250)
+                if await backdrop.count() == 0 or not await backdrop.first.is_visible():
+                    return
+            except Exception:
+                pass
+
+            # 2. Jika masih ada dialog modal (misal popup sambutan/info), klik tombol tutupnya
+            dismiss_selectors = (
+                '.cdk-overlay-container button[aria-label*="Tutup" i]',
+                '.cdk-overlay-container button[aria-label*="Close" i]',
+                '.cdk-overlay-container button:has-text("Tutup")',
+                '.cdk-overlay-container button:has-text("Mengerti")',
+                '.cdk-overlay-container button:has-text("Lain kali")',
+                '.cdk-overlay-container button:has-text("Nanti")',
+                '.cdk-overlay-container button:has-text("Got it")',
+                '.cdk-overlay-container button:has-text("Not now")',
+                '.cdk-overlay-container button:has-text("Close")',
+                '.cdk-overlay-container button:has-text("OK")',
+            )
+            clicked_dialog_btn = False
+            for sel in dismiss_selectors:
+                try:
+                    btn = self.page.locator(sel).first
+                    if await btn.count() > 0 and await btn.is_visible():
+                        await btn.click(timeout=2_000)
+                        clicked_dialog_btn = True
+                        await self.page.wait_for_timeout(250)
+                        break
+                except Exception:
+                    continue
+
+            if clicked_dialog_btn:
+                continue
+
+            # 3. Fallback: klik langsung pada backdrop agar menu CDK tertutup
+            try:
+                await backdrop.first.click(position={"x": 10, "y": 10}, force=True, timeout=2_000)
+                await self.page.wait_for_timeout(250)
+            except Exception:
+                break
+
     async def _select_thinking_mode(self, thinking_mode: str = "Medium") -> None:
         """Ubah mode berpikir dari bawaan 'Low' ke target thinking_mode secara aman."""
         if self.page is None:
@@ -332,12 +389,13 @@ class GeminiWebScanner:
                     continue
 
             # Tutup menu jika opsi target tidak ditemukan agar tidak menghalangi input
-            await self.page.keyboard.press("Escape")
+            await self._dismiss_overlays()
             logger.warning(
                 "Opsi mode berpikir '%s' tidak ditemukan di menu dropdown.",
                 thinking_mode,
             )
         except Exception as exc:
+            await self._dismiss_overlays()
             logger.warning(
                 "Gagal mengganti mode berpikir ke '%s' (tetap melanjutkan scan): %s",
                 thinking_mode,
@@ -362,6 +420,7 @@ class GeminiWebScanner:
                 "Sesi akun Google terputus (logout) — silakan login ulang via VNC"
             )
 
+        await self._dismiss_overlays()
         await self._select_thinking_mode(thinking_mode)
         self.student_scan_count = 0
         self.force_new_chat = False
@@ -429,9 +488,13 @@ class GeminiWebScanner:
                         continue
 
         if not uploaded:
+            await self._dismiss_overlays()
             raise RuntimeError(
                 "Elemen unggah gambar (input[type='file']) tidak ditemukan di halaman Gemini."
             )
+
+        # Pastikan menu unggah Angular CDK (backdrop) tertutup setelah file dipilih
+        await self._dismiss_overlays()
 
         # Tunggu preview gambar siap di DOM
         preview_selectors = (
@@ -551,6 +614,7 @@ class GeminiWebScanner:
         if self.page is None:
             raise RuntimeError("Tab browser Gemini Web tidak tersedia.")
 
+        await self._dismiss_overlays()
         editor = self.page.locator(
             'div[contenteditable="true"][role="textbox"], .ql-editor[contenteditable="true"], div[contenteditable="true"]'
         ).first

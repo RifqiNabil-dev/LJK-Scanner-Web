@@ -23,6 +23,7 @@ apt-get install -y --no-install-recommends \
   gnupg \
   wget \
   xvfb \
+  xauth \
   x11vnc \
   fonts-liberation \
   xdg-utils
