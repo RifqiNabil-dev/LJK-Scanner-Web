@@ -93,6 +93,9 @@ class GeminiWebScanner:
                 minimum=30,
             )
         )
+        self.thinking_mode = (
+            os.getenv("GEMINI_THINKING_MODE", "Medium").strip() or "Medium"
+        )
 
         self.playwright: Any = None
         self.context: Any = None
@@ -761,14 +764,14 @@ class GeminiWebScanner:
                                 except Exception:
                                     continue
 
-                    # 3. Fallback: baca inner_text/text_content langsung dari kontainer respons
+                    # 3. Fallback: baca inner_text langsung HANYA jika sudah berisi tanda '{' (hindari teks 'Tampilkan proses berpikir')
                     try:
                         text = (await latest.inner_text(timeout=2_000) or "").strip()
-                        if text:
+                        if text and "{" in text:
                             return text
                     except Exception:
                         text = (await latest.text_content(timeout=2_000) or "").strip()
-                        if text:
+                        if text and "{" in text:
                             return text
             except Exception:
                 continue
@@ -899,9 +902,14 @@ class GeminiWebScanner:
                 continue
 
             if current_text:
-                if saw_generation and stable_ticks >= 3:
-                    return current_text
-                if not saw_generation and stable_ticks >= 5:
+                has_json_braces = "{" in current_text and "}" in current_text
+                if has_json_braces:
+                    if saw_generation and stable_ticks >= 3:
+                        return current_text
+                    if not saw_generation and stable_ticks >= 5:
+                        return current_text
+                elif stable_ticks >= 25:
+                    # Tunggu 10 detik stabil jika respons bukan JSON (hindari kepotong saat fase 'Tampilkan proses berpikir')
                     return current_text
 
             await self.page.wait_for_timeout(400)
@@ -1064,6 +1072,12 @@ class GeminiWebScanner:
         # 4. Fallback regex { ... } terluar + perbaikan JSON otomatis
         match = _JSON_OBJECT_RE.search(raw_text)
         if not match:
+            preview = " ".join(raw_text.split())[:220]
+            logger.warning(
+                "Respons Gemini Web tidak berisi JSON (len=%d): %s",
+                len(raw_text),
+                preview,
+            )
             raise ValueError(
                 "Respons Gemini Web tidak mengandung objek JSON yang valid."
             )
@@ -1117,7 +1131,7 @@ class GeminiWebScanner:
                 )
 
                 if needs_fresh_chat:
-                    await self._start_fresh_chat(thinking_mode="Medium")
+                    await self._start_fresh_chat(thinking_mode=self.thinking_mode)
                 else:
                     logged_in = await self._check_logged_in(navigate_if_blank=False)
                     if not logged_in:

@@ -180,7 +180,8 @@ export function App() {
       />
 
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-5 sm:px-6 sm:py-6">
-        {apiError ? (
+        {apiError &&
+        !(apiError.isUnreachable && scanner.isOffline && (activeTab === "scan" || activeTab === "create")) ? (
           <div
             role="alert"
             className="mb-5 flex flex-col justify-between gap-3 rounded-lg border border-status-bad/30 bg-status-bad-bg p-4 text-status-bad sm:flex-row sm:items-center"

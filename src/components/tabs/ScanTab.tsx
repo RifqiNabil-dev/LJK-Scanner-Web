@@ -252,9 +252,7 @@ export function ScanTab({
       }
       if (isServerOfflineError(err)) {
         scanner.reportServerOffline();
-        setError(
-          "Server pemindai sedang offline (kemungkinan gangguan listrik atau jaringan di server). Silakan coba beberapa saat lagi."
-        );
+        setError(null);
         toast.error("Server pemindai sedang offline");
       } else {
         const message = isApiError(err) ? err.message : "Gagal mengirim foto lembar jawaban.";
@@ -439,7 +437,7 @@ export function ScanTab({
         </CardContent>
       </Card>
 
-      {error ? (
+      {error && !scanner.isOffline ? (
         <div
           role="alert"
           className="flex items-start gap-2.5 rounded-lg border border-status-bad/30 bg-status-bad-bg p-3 text-sm text-status-bad"

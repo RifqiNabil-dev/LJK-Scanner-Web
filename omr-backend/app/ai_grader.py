@@ -345,11 +345,10 @@ def build_extract_key_prompt(include_json_schema: bool = False) -> str:
     )
     if include_json_schema:
         prompt = (
-            f"{SYSTEM_KEY_INSTRUCTION}\n\n"
             f"{prompt}\n\n"
-            "ATURAN OUTPUT WAJIB: Kembalikan HANYA JSON mentah ringkas (kompak, tanpa indentasi berlebih) yang valid tanpa blok markdown ```json "
-            "dan tanpa teks pengantar/penutup. Jika di dalam teks ada tanda kutip ganda, "
-            "ganti dengan kutip tunggal (') atau escape sebagai \\\" agar JSON valid. Struktur persis:\n"
+            "Mohon balas langsung dengan JSON mentah ringkas (kompak, tanpa blok markdown ```json "
+            "dan tanpa teks pengantar/penutup). Jika di dalam teks ada tanda kutip ganda, "
+            "ganti dengan kutip tunggal (') atau escape sebagai \\\" agar JSON valid. Format JSON:\n"
             '{"detected_subject":"string","items":[{"number":"1","section":"pg|pg_kompleks|isian|menjodohkan|uraian","expected_answer":"string","max_points":1}]}'
         )
     return prompt
@@ -556,24 +555,46 @@ def build_grading_prompt(
         )
         for item in rubric
     ]
-    rubric_json = json.dumps(
-        prompt_rubric,
-        ensure_ascii=False,
-        indent=2,
+    rubric_json = (
+        json.dumps(prompt_rubric, ensure_ascii=False, separators=(",", ":"))
+        if include_json_schema
+        else json.dumps(prompt_rubric, ensure_ascii=False, indent=2)
+    )
+
+    pg_instruction = (
+        "Isi points_awarded=0, reason='', dan gunakan status 'AMBIGUOUS' HANYA jika ada tanda ganda/coretan tidak jelas "
+        "(selain itu isi 'BLANK' jika kosong atau 'CORRECT'). Penilaian akhir dihitung otomatis oleh sistem.\n"
+        if include_json_schema
+        else "Isi expected_answer='', points_awarded=0, dan gunakan status 'AMBIGUOUS' HANYA jika ada tanda ganda/coretan tidak jelas "
+        "(selain itu isi 'BLANK' jika kosong atau 'CORRECT'). Penilaian akhir dihitung otomatis oleh sistem.\n"
+    )
+
+    header_instruction = (
+        "1. Catat nama dan nomor absen di bagian atas lembar jika terlihat (kosongkan '' jika tidak ada).\n"
+        if include_json_schema
+        else (
+            "1. Baca NAMA PESERTA DIDIK dan NOMOR PESERTA / NO. ABSEN di bagian atas/header lembar dengan SANGAT TELITI:\n"
+            "   - Transkripsikan nama tulisan tangan siswa huruf demi huruf persis seperti yang tertulis (perhatikan kemiripan huruf tulisan tangan seperti a/o, n/u, r/v, i/l, m/n, e/c); JANGAN mengganti atau menebak menjadi nama umum lain.\n"
+            "   - Jangan memasukkan teks label cetak (seperti 'Nama', 'Kelas', 'Mapel', nama sekolah, atau nama guru) ke dalam detected_student_name.\n"
+            "   - Untuk detected_student_number, isi HANYA nomor absen/nomor peserta jika tertulis (bukan nama kelas seperti '8B' dan bukan tanggal). Kosongkan '' jika tidak tertulis.\n"
+        )
+    )
+
+    intro_line = (
+        "Tolong bantu saya sebagai guru mengoreksi foto lembar jawaban latihan siswa berikut secara objektif sesuai rubrik penilaian.\n"
+        if include_json_schema
+        else "Kamu adalah asisten guru Indonesia yang teliti mengoreksi foto lembar jawaban siswa tulisan tangan.\n"
     )
 
     prompt = (
-        "Kamu adalah asisten guru Indonesia yang teliti mengoreksi foto lembar jawaban siswa tulisan tangan.\n"
+        f"{intro_line}"
         "Tugasmu:\n"
-        "1. Baca NAMA PESERTA DIDIK dan NOMOR PESERTA / NO. ABSEN di bagian atas/header lembar dengan SANGAT TELITI:\n"
-        "   - Transkripsikan nama tulisan tangan siswa huruf demi huruf persis seperti yang tertulis (perhatikan kemiripan huruf tulisan tangan seperti a/o, n/u, r/v, i/l, m/n, e/c); JANGAN mengganti atau menebak menjadi nama umum lain.\n"
-        "   - Jangan memasukkan teks label cetak (seperti 'Nama', 'Kelas', 'Mapel', nama sekolah, atau nama guru) ke dalam detected_student_name.\n"
-        "   - Untuk detected_student_number, isi HANYA nomor absen/nomor peserta jika tertulis (bukan nama kelas seperti '8B' dan bukan tanggal). Kosongkan '' jika tidak tertulis.\n"
+        f"{header_instruction}"
         "2. Baca jawaban siswa untuk SETIAP nomor yang ada pada RUBRIK di bawah ini.\n"
         "   - Untuk 'pg' dan 'pg_kompleks': kunci jawaban sengaja disembunyikan agar pembacaan objektif. "
         "Tugasmu HANYA membaca huruf pilihan siswa yang dicentang/disilang/dilingkari di kertas "
         "(contoh 'A' untuk pg, 'B, C' untuk pg_kompleks, kosongkan '' jika tidak dijawab). "
-        "Isi expected_answer='', points_awarded=0, dan gunakan status 'AMBIGUOUS' HANYA jika ada tanda ganda/coretan tidak jelas (selain itu isi 'BLANK' jika kosong atau 'CORRECT'). Penilaian akhir dihitung otomatis oleh sistem.\n"
+        f"{pg_instruction}"
         "   - Untuk 'menjodohkan': bandingkan pasangan sub-nomor satu per satu dengan expected_answer dan beri nilai proporsional.\n"
         "   - Untuk 'isian' dan 'uraian': nilai berdasarkan kebenaran konsep/makna dibandingkan expected_answer (abaikan salah eja/typo kecil). "
         "Perhatikan tanda panah 'Lanjutan' atau sambungan tulisan di baris lain! Beri poin antara 0 hingga max_points (kelipatan 0.5) dan tulis alasan singkat dalam Bahasa Indonesia (maksimal 1 kalimat) pada field 'reason'.\n"
@@ -589,12 +610,11 @@ def build_grading_prompt(
 
     if include_json_schema:
         prompt = (
-            f"{SYSTEM_GRADING_INSTRUCTION}\n\n"
             f"{prompt}\n\n"
-            "ATURAN OUTPUT WAJIB: Kembalikan HANYA JSON mentah ringkas (kompak, tanpa indentasi berlebih) yang valid tanpa blok markdown ```json "
-            "dan tanpa teks pengantar/penutup. JANGAN mengulang field expected_answer, section, atau max_points (sistem mengisinya otomatis dari rubrik). "
+            "Mohon balas langsung dengan JSON mentah ringkas (kompak, tanpa blok markdown ```json "
+            "dan tanpa teks pengantar/penutup). Tidak perlu mengulang field expected_answer, section, atau max_points (sistem mengisinya otomatis dari rubrik). "
             "Untuk soal pg dan pg_kompleks, isi reason='' agar lebih cepat. Jika di dalam teks ada tanda kutip ganda, "
-            "ganti dengan kutip tunggal (') atau escape sebagai \\\" agar JSON valid. Struktur persis:\n"
+            "ganti dengan kutip tunggal (') atau escape sebagai \\\" agar JSON valid. Format JSON:\n"
             '{"detected_student_name":"","detected_student_number":"","items":[{"number":"1","student_answer":"string","points_awarded":0,"status":"CORRECT|PARTIAL|WRONG|BLANK|AMBIGUOUS","reason":"singkat"}]}'
         )
     return prompt

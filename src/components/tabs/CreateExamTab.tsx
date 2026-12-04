@@ -82,7 +82,6 @@ export function CreateExamTab({
     () => createDefaultSectionWeights()
   );
   const [isExtracting, setIsExtracting] = useState(false);
-  const [extractedWithFallback, setExtractedWithFallback] = useState(false);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -143,7 +142,6 @@ export function CreateExamTab({
 
       const extracted = await extractAnswerKeyFromPhoto(prepared);
       scanner.reportScanResult(extracted, "Ekstraksi kunci jawaban ini");
-      setExtractedWithFallback(Boolean(extracted.is_fallback));
 
       if (extracted.items.length === 0) {
         setError("AI tidak menemukan jawaban pada foto. Pastikan foto jelas dan tegak.");
@@ -165,9 +163,7 @@ export function CreateExamTab({
     } catch (err) {
       if (isServerOfflineError(err)) {
         scanner.reportServerOffline();
-        setError(
-          "Server pemindai sedang offline (kemungkinan gangguan listrik atau jaringan di server). Silakan coba beberapa saat lagi."
-        );
+        setError(null);
         toast.error("Server pemindai sedang offline");
       } else {
         setError(isApiError(err) ? err.message : "Gagal mengekstrak kunci jawaban dari foto.");
@@ -311,7 +307,6 @@ export function CreateExamTab({
       setTitle("");
       setClassName("");
       setRubric([]);
-      setExtractedWithFallback(false);
       onCreated(exam);
     } catch (err) {
       setError(isApiError(err) ? err.message : "Gagal membuat ujian.");
@@ -525,15 +520,6 @@ export function CreateExamTab({
                 </Button>
               </div>
 
-              {extractedWithFallback && rubric.length > 0 ? (
-                <div
-                  role="status"
-                  className="rounded-lg border border-amber-500/40 bg-amber-50 px-3 py-2.5 text-xs font-medium text-amber-950 dark:border-amber-500/35 dark:bg-amber-950/40 dark:text-amber-200"
-                >
-                  ⚠️ Kunci jawaban ini diekstrak menggunakan model cadangan. Periksa kembali setiap nomor dan teks jawaban sebelum menyimpan ujian.
-                </div>
-              ) : null}
-
               <div className="space-y-2">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
                   <p className="text-sm font-medium text-foreground">
@@ -726,7 +712,7 @@ export function CreateExamTab({
             </div>
           )}
 
-          {error ? (
+          {error && !scanner.isOffline ? (
             <p role="alert" className="text-sm text-status-bad">
               {error}
             </p>
