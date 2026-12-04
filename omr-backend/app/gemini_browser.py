@@ -15,9 +15,9 @@ GEMINI_APP_URL = "https://gemini.google.com/app"
 DEFAULT_PROFILE_DIR = "/opt/gemini-profile"
 DEFAULT_MAX_SCANS_PER_SESSION = 12
 DEFAULT_RESPONSE_TIMEOUT_SECONDS = 120
-DEFAULT_MEDIUM_TIMEOUT_SECONDS = 120
-DEFAULT_MEDIUM_FIRST_JSON_TIMEOUT_SECONDS = 85
-DEFAULT_MAX_ATTEMPTS = 2
+DEFAULT_MEDIUM_TIMEOUT_SECONDS = 90
+DEFAULT_MEDIUM_FIRST_JSON_TIMEOUT_SECONDS = 50
+DEFAULT_MAX_ATTEMPTS = 3
 CHROME_CRASH_LOCK_FILES = ("SingletonLock", "SingletonSocket", "SingletonCookie")
 
 ScanType = Literal["answer_key", "student"]
@@ -680,8 +680,36 @@ class GeminiWebScanner:
                 break
             await self.page.wait_for_timeout(250)
 
-        # Jeda singkat agar unggahan gambar benar-benar selesai sebelum menekan Enter
-        await self.page.wait_for_timeout(1000 if preview_ready else 2000)
+        # Tunggu indikator progress/spinner upload di area input benar-benar hilang
+        # agar foto sudah 100% selesai terunggah ke server Google sebelum tombol Kirim ditekan
+        spinner_selectors = (
+            'uploader-file-preview mat-progress-spinner',
+            'uploader-file-preview mat-progress-bar',
+            'uploader-file-preview [role="progressbar"]',
+            '.input-area-container mat-progress-spinner',
+            '.input-area-container mat-progress-bar',
+            '.input-area-container [role="progressbar"]',
+            '[data-test-id*="upload"] [role="progressbar"]',
+            '.file-preview [role="progressbar"]',
+            '.file-preview mat-progress-spinner',
+        )
+        upload_deadline = time.monotonic() + 20.0
+        while time.monotonic() < upload_deadline:
+            still_uploading = False
+            for sp_sel in spinner_selectors:
+                try:
+                    sp = self.page.locator(sp_sel)
+                    if await sp.count() > 0 and await sp.first.is_visible():
+                        still_uploading = True
+                        break
+                except Exception:
+                    continue
+            if not still_uploading:
+                break
+            await self.page.wait_for_timeout(300)
+
+        # Jeda singkat agar token gambar selesai diproses di server sebelum menekan Kirim
+        await self.page.wait_for_timeout(2000 if preview_ready else 3000)
 
     async def _get_response_elements(self) -> tuple[str, int]:
         """Temukan selector elemen respons model dan jumlah respons yang sudah ada."""
@@ -849,6 +877,143 @@ class GeminiWebScanner:
             except Exception:
                 continue
 
+    async def _wait_for_response(
+        self,
+        prev_selector: str,
+        prev_count: int,
+        timeout_seconds: float,
+        first_json_timeout_seconds: float | None = None,
+        editor: Any = None,
+    ) -> str:
+        """Tunggu respons AI hingga selesai streaming & stabil."""
+        if self.page is None:
+            raise RuntimeError("Tab browser Gemini Web tidak tersedia.")
+
+        deadline = time.monotonic() + timeout_seconds
+        saw_generation = False
+        last_text = ""
+        stable_ticks = 0
+        retry_submit_count = 0
+        expected_min_count = prev_count + 1
+        loop_started = time.monotonic()
+
+        while time.monotonic() < deadline:
+            if "accounts.google.com" in (self.page.url or "").lower():
+                self.is_logged_in = False
+                raise RuntimeError(
+                    "Sesi akun Google terputus (logout) saat memproses jawaban — silakan login ulang via VNC"
+                )
+
+            generating = await self._is_generating()
+            current_text = await self._read_latest_response_text(
+                prev_selector, expected_min_count
+            )
+
+            # Jika 3-9 detik pertama belum ada tanda mulai & prompt masih tertahan di kotak input, kirim ulang
+            if (
+                editor is not None
+                and not generating
+                and not saw_generation
+                and not current_text
+                and retry_submit_count < 3
+                and (time.monotonic() - loop_started) >= (3.0 * (retry_submit_count + 1))
+            ):
+                try:
+                    editor_text = (await editor.inner_text(timeout=2_000) or "").strip()
+                    if len(editor_text) > 20:
+                        retry_submit_count += 1
+                        logger.info(
+                            "Prompt masih di kotak input (upload gambar baru selesai); mencoba kirim ulang #%d.",
+                            retry_submit_count,
+                        )
+                        if not await self._try_click_send_button():
+                            await editor.press("Enter")
+                except Exception:
+                    pass
+
+            if current_text:
+                if current_text == last_text:
+                    stable_ticks += 1
+                else:
+                    last_text = current_text
+                    stable_ticks = 0
+
+            if generating:
+                saw_generation = True
+                # Deteksi dini macet saat fase thinking (belum menulis '{' sama sekali)
+                if (
+                    first_json_timeout_seconds is not None
+                    and (time.monotonic() - loop_started) >= first_json_timeout_seconds
+                    and "{" not in current_text
+                ):
+                    logger.warning(
+                        "Gemini Web tidak kunjung mulai menulis JSON dalam %d detik (masih di fase thinking); menghentikan proses.",
+                        int(first_json_timeout_seconds),
+                    )
+                    await self._stop_generation()
+                    raise TimeoutError(
+                        f"Gemini Web macet di fase berpikir lebih dari {int(first_json_timeout_seconds)} detik."
+                    )
+                # Pengaman: jika selector Stop false-positive tapi JSON lengkap sudah stabil >= 8 detik
+                if (
+                    current_text
+                    and stable_ticks >= 20
+                    and self._try_parse_dict(current_text) is not None
+                ):
+                    return current_text
+                await self.page.wait_for_timeout(400)
+                continue
+
+            if current_text:
+                has_json_braces = "{" in current_text and "}" in current_text
+                if has_json_braces:
+                    if saw_generation and stable_ticks >= 3:
+                        return current_text
+                    if not saw_generation and stable_ticks >= 5:
+                        return current_text
+                elif stable_ticks >= 25:
+                    return current_text
+
+            await self.page.wait_for_timeout(400)
+
+        if last_text and self._try_parse_dict(last_text) is not None:
+            return last_text
+
+        editor_leftover = -1
+        if editor is not None:
+            try:
+                editor_leftover = len((await editor.inner_text(timeout=2_000) or "").strip())
+            except Exception:
+                editor_leftover = -1
+        try:
+            still_generating = await self._is_generating()
+            dom_diag = await self.page.evaluate(
+                """() => ({
+                    url: location.href,
+                    modelResponse: document.querySelectorAll('model-response').length,
+                    responseContainer: document.querySelectorAll('response-container').length,
+                    messageContent: document.querySelectorAll('message-content').length,
+                    markdown: document.querySelectorAll('.markdown').length,
+                    tailText: (document.body.innerText || '').trim().slice(-240).replace(/\\s+/g, ' ')
+                })"""
+            )
+            await self.page.screenshot(path="/tmp/gemini_timeout.png")
+        except Exception:
+            still_generating = None
+            dom_diag = {}
+        logger.warning(
+            "Timeout Gemini Web (saw_generation=%s, still_generating=%s, last_text_len=%d, editor_leftover=%d, prev_count=%d, dom=%s).",
+            saw_generation,
+            still_generating,
+            len(last_text),
+            editor_leftover,
+            prev_count,
+            dom_diag,
+        )
+        raise TimeoutError(
+            f"Timeout menunggu respons Gemini Web lebih dari {int(timeout_seconds)} detik."
+        )
+
     async def _send_prompt_and_wait(
         self,
         prompt: str,
@@ -889,128 +1054,133 @@ class GeminiWebScanner:
             if not await self._is_generating():
                 await self._try_click_send_button()
 
-        deadline = time.monotonic() + effective_timeout
-        saw_generation = False
-        last_text = ""
-        stable_ticks = 0
-        retry_submit_count = 0
-        expected_min_count = prev_count + 1
-        loop_started = time.monotonic()
+        return await self._wait_for_response(
+            prev_selector=prev_selector,
+            prev_count=prev_count,
+            timeout_seconds=effective_timeout,
+            first_json_timeout_seconds=first_json_timeout_seconds,
+            editor=editor,
+        )
 
-        while time.monotonic() < deadline:
-            if "accounts.google.com" in (self.page.url or "").lower():
-                self.is_logged_in = False
-                raise RuntimeError(
-                    "Sesi akun Google terputus (logout) saat memproses jawaban — silakan login ulang via VNC"
-                )
+    async def _try_retry_via_edit_prompt(
+        self,
+        timeout_seconds: float,
+        first_json_timeout_seconds: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Ulangi prompt di chat yang sama via tombol 'Edit perintah' (gambar sudah terunggah di server Google)."""
+        if self.page is None or self.page.is_closed():
+            return None
 
-            generating = await self._is_generating()
-            current_text = await self._read_latest_response_text(
-                prev_selector, expected_min_count
-            )
+        try:
+            await self._dismiss_overlays()
 
-            # Jika 3-15 detik pertama belum ada tanda mulai & prompt masih tertahan di kotak input, kirim ulang
-            if (
-                not generating
-                and not saw_generation
-                and not current_text
-                and retry_submit_count < 3
-                and (time.monotonic() - loop_started) >= (3.0 * (retry_submit_count + 1))
-            ):
+            # Arahkan kursor ke gelembung pesan pengguna terakhir agar tombol 'Edit perintah' muncul
+            for query_sel in ("user-query", ".user-query-container", ".query-content"):
                 try:
-                    editor_text = (await editor.inner_text() or "").strip()
-                    if len(editor_text) > 20:
-                        retry_submit_count += 1
-                        logger.info(
-                            "Prompt masih di kotak input (upload gambar baru selesai); mencoba kirim ulang #%d.",
-                            retry_submit_count,
-                        )
-                        if not await self._try_click_send_button():
-                            await editor.press("Enter")
+                    q = self.page.locator(query_sel)
+                    if await q.count() > 0:
+                        await q.last.hover(timeout=3_000)
+                        await self.page.wait_for_timeout(350)
+                        break
                 except Exception:
-                    pass
+                    continue
 
-            if current_text:
-                if current_text == last_text:
-                    stable_ticks += 1
-                else:
-                    last_text = current_text
-                    stable_ticks = 0
+            edit_btn = None
+            edit_selectors = (
+                'user-query button[aria-label*="Edit" i]',
+                'user-query button[mattooltip*="Edit" i]',
+                'button[aria-label*="Edit perintah" i]',
+                'button[aria-label*="Edit prompt" i]',
+                'button[mattooltip*="Edit perintah" i]',
+                'button[mattooltip*="Edit prompt" i]',
+                'button[aria-label*="Edit text" i]',
+            )
+            for sel in edit_selectors:
+                try:
+                    loc = self.page.locator(sel)
+                    count = await loc.count()
+                    if count > 0 and await loc.nth(count - 1).is_visible():
+                        edit_btn = loc.nth(count - 1)
+                        break
+                except Exception:
+                    continue
 
-            if generating:
-                saw_generation = True
-                # Deteksi dini macet saat fase thinking (mis. Medium belum menulis '{' sama sekali)
-                if (
-                    first_json_timeout_seconds is not None
-                    and (time.monotonic() - loop_started) >= first_json_timeout_seconds
-                    and "{" not in current_text
-                ):
-                    logger.warning(
-                        "Gemini Web tidak kunjung mulai menulis JSON dalam %d detik (masih di fase thinking); menghentikan proses.",
-                        int(first_json_timeout_seconds),
-                    )
-                    await self._stop_generation()
-                    raise TimeoutError(
-                        f"Gemini Web macet di fase berpikir lebih dari {int(first_json_timeout_seconds)} detik."
-                    )
-                # Pengaman: jika selector Stop false-positive tapi JSON lengkap sudah stabil >= 8 detik
-                if (
-                    current_text
-                    and stable_ticks >= 20
-                    and self._try_parse_dict(current_text) is not None
-                ):
-                    return current_text
-                await self.page.wait_for_timeout(400)
-                continue
+            if edit_btn is None:
+                return None
 
-            if current_text:
-                has_json_braces = "{" in current_text and "}" in current_text
-                if has_json_braces:
-                    if saw_generation and stable_ticks >= 3:
-                        return current_text
-                    if not saw_generation and stable_ticks >= 5:
-                        return current_text
-                elif stable_ticks >= 25:
-                    # Tunggu 10 detik stabil jika respons bukan JSON (hindari kepotong saat fase 'Tampilkan proses berpikir')
-                    return current_text
+            prev_selector, _ = await self._get_response_elements()
 
+            await edit_btn.click(timeout=3_000)
             await self.page.wait_for_timeout(400)
 
-        if last_text and self._try_parse_dict(last_text) is not None:
-            return last_text
+            edit_box = None
+            for box_sel in (
+                'user-query textarea',
+                '.edit-container textarea',
+                'textarea[aria-label*="Edit" i]',
+                'textarea',
+            ):
+                try:
+                    loc = self.page.locator(box_sel)
+                    count = await loc.count()
+                    if count > 0 and await loc.nth(count - 1).is_visible():
+                        edit_box = loc.nth(count - 1)
+                        break
+                except Exception:
+                    continue
 
-        try:
-            editor_leftover = len((await editor.inner_text(timeout=2_000) or "").strip())
-        except Exception:
-            editor_leftover = -1
-        try:
-            still_generating = await self._is_generating()
-            dom_diag = await self.page.evaluate(
-                """() => ({
-                    url: location.href,
-                    modelResponse: document.querySelectorAll('model-response').length,
-                    responseContainer: document.querySelectorAll('response-container').length,
-                    messageContent: document.querySelectorAll('message-content').length,
-                    markdown: document.querySelectorAll('.markdown').length,
-                    tailText: (document.body.innerText || '').trim().slice(-240).replace(/\\s+/g, ' ')
-                })"""
+            if edit_box is None:
+                await self._dismiss_overlays()
+                return None
+
+            current_val = await edit_box.input_value(timeout=3_000)
+            # Ubah 1 karakter di akhir (tambah/hapus titik) agar tombol 'Perbarui' aktif
+            if current_val.endswith("."):
+                updated_val = current_val[:-1]
+            else:
+                updated_val = f"{current_val}."
+            await edit_box.fill(updated_val)
+            await self.page.wait_for_timeout(250)
+
+            clicked_update = False
+            for update_sel in (
+                'button:has-text("Perbarui")',
+                'button:has-text("Update")',
+                'button[aria-label*="Perbarui" i]',
+                'button[aria-label*="Update" i]',
+            ):
+                try:
+                    ubtn = self.page.locator(update_sel).last
+                    if (
+                        await ubtn.count() > 0
+                        and await ubtn.is_visible()
+                        and await ubtn.is_enabled()
+                    ):
+                        await ubtn.click(timeout=3_000)
+                        clicked_update = True
+                        break
+                except Exception:
+                    continue
+
+            if not clicked_update:
+                await self._dismiss_overlays()
+                return None
+
+            logger.info("Mengulang prompt di chat yang sama melalui tombol 'Edit perintah'.")
+            await self.page.wait_for_timeout(600)
+            raw_response = await self._wait_for_response(
+                prev_selector=prev_selector,
+                prev_count=0,
+                timeout_seconds=timeout_seconds,
+                first_json_timeout_seconds=first_json_timeout_seconds,
+                editor=None,
             )
-            await self.page.screenshot(path="/tmp/gemini_timeout.png")
-        except Exception:
-            still_generating = None
-            dom_diag = {}
-        logger.warning(
-            "Timeout Gemini Web (saw_generation=%s, still_generating=%s, last_text_len=%d, editor_leftover=%d, prev_count=%d, dom=%s).",
-            saw_generation,
-            still_generating,
-            len(last_text),
-            editor_leftover,
-            prev_count,
-            dom_diag,
-        )
-        raise TimeoutError(
-            f"Timeout menunggu respons Gemini Web lebih dari {int(effective_timeout)} detik."
-        )
+            return self._extract_json_dict(raw_response)
+        except (TimeoutError, ValueError):
+            raise
+        except Exception as exc:
+            logger.info("Retry via 'Edit perintah' tidak tersedia (%s); lanjut chat baru.", exc)
+            return None
 
     @staticmethod
     def _repair_json_text(candidate: str) -> str:
@@ -1223,9 +1393,21 @@ class GeminiWebScanner:
                 last_attempt_error: Exception | None = None
 
                 for attempt in range(1, self.max_attempts + 1):
+                    is_medium_active = self.active_thinking_mode.strip().lower() == "medium"
+                    attempt_timeout = (
+                        self.medium_timeout_seconds
+                        if is_medium_active
+                        else self.response_timeout_seconds
+                    )
+                    attempt_first_json_timeout = (
+                        self.medium_first_json_timeout_seconds
+                        if is_medium_active
+                        else None
+                    )
+
                     if attempt > 1:
                         logger.warning(
-                            "Percobaan #%d di mode '%s' gagal (%s) — menghentikan respons, membuka chat baru, dan mencoba percobaan #%d/%d.",
+                            "Percobaan #%d di mode '%s' gagal (%s) — menghentikan respons dan mencoba percobaan #%d/%d.",
                             attempt - 1,
                             self.active_thinking_mode,
                             last_attempt_error,
@@ -1233,23 +1415,31 @@ class GeminiWebScanner:
                             self.max_attempts,
                         )
                         await self._stop_generation()
+                        # Hanya pakai retry 'Edit perintah' pada chat baru (student_scan_count == 0)
+                        # agar 0% risiko terbaca ulang JSON siswa sebelumnya di thread yang sama.
+                        if self.student_scan_count == 0:
+                            try:
+                                edited_result = await self._try_retry_via_edit_prompt(
+                                    timeout_seconds=attempt_timeout,
+                                    first_json_timeout_seconds=attempt_first_json_timeout,
+                                )
+                                if edited_result is not None:
+                                    result = edited_result
+                                    break
+                            except (TimeoutError, ValueError) as exc:
+                                last_attempt_error = exc
+                                if not self.is_logged_in or attempt >= self.max_attempts:
+                                    raise
+                                continue
+
                         await self._start_fresh_chat(thinking_mode=self.thinking_mode)
 
-                    is_medium_active = self.active_thinking_mode.strip().lower() == "medium"
                     try:
                         result = await self._execute_single_scan(
                             image_path=image_path,
                             enforced_prompt=enforced_prompt,
-                            timeout_seconds=(
-                                self.medium_timeout_seconds
-                                if is_medium_active
-                                else self.response_timeout_seconds
-                            ),
-                            first_json_timeout_seconds=(
-                                self.medium_first_json_timeout_seconds
-                                if is_medium_active
-                                else None
-                            ),
+                            timeout_seconds=attempt_timeout,
+                            first_json_timeout_seconds=attempt_first_json_timeout,
                         )
                         break
                     except (TimeoutError, ValueError) as exc:

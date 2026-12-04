@@ -572,7 +572,7 @@ def build_grading_prompt(
 
     if include_json_schema and skip_header_identity:
         header_instruction = (
-            "1. Abaikan bagian nama/identitas di atas kertas (kosongkan detected_student_name='' dan detected_student_number=''); langsung fokus pada soal.\n"
+            "1. Langsung fokus memeriksa nomor soal pada rubrik (biarkan detected_student_name='' dan detected_student_number='').\n"
         )
     elif include_json_schema:
         header_instruction = (
