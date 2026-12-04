@@ -530,7 +530,7 @@ export function CreateExamTab({
                   role="status"
                   className="rounded-lg border border-amber-500/40 bg-amber-50 px-3 py-2.5 text-xs font-medium text-amber-950 dark:border-amber-500/35 dark:bg-amber-950/40 dark:text-amber-200"
                 >
-                  ⚠️ Kunci jawaban ini diekstrak menggunakan model cadangan (AI Studio). Periksa kembali setiap nomor dan teks jawaban sebelum menyimpan ujian.
+                  ⚠️ Kunci jawaban ini diekstrak menggunakan model cadangan. Periksa kembali setiap nomor dan teks jawaban sebelum menyimpan ujian.
                 </div>
               ) : null}
 
