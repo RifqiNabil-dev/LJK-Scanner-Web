@@ -541,6 +541,7 @@ _VALID_AI_STATUSES = {"CORRECT", "PARTIAL", "WRONG", "BLANK", "AMBIGUOUS"}
 def build_grading_prompt(
     rubric: List[RubricItem],
     include_json_schema: bool = False,
+    skip_header_identity: bool = False,
 ) -> str:
     # Blind reading untuk PG & PG Kompleks: sembunyikan expected_answer agar AI tidak bias mengintip kunci
     prompt_rubric = [
@@ -569,19 +570,24 @@ def build_grading_prompt(
         "(selain itu isi 'BLANK' jika kosong atau 'CORRECT'). Penilaian akhir dihitung otomatis oleh sistem.\n"
     )
 
-    header_instruction = (
-        "1. Catat nama dan nomor absen di bagian atas lembar jika terlihat (kosongkan '' jika tidak ada).\n"
-        if include_json_schema
-        else (
+    if include_json_schema and skip_header_identity:
+        header_instruction = (
+            "1. Abaikan bagian nama/identitas di atas kertas (kosongkan detected_student_name='' dan detected_student_number=''); langsung fokus pada soal.\n"
+        )
+    elif include_json_schema:
+        header_instruction = (
+            "1. Catat nama dan nomor absen di bagian atas lembar jika terlihat (kosongkan '' jika tidak ada).\n"
+        )
+    else:
+        header_instruction = (
             "1. Baca NAMA PESERTA DIDIK dan NOMOR PESERTA / NO. ABSEN di bagian atas/header lembar dengan SANGAT TELITI:\n"
             "   - Transkripsikan nama tulisan tangan siswa huruf demi huruf persis seperti yang tertulis (perhatikan kemiripan huruf tulisan tangan seperti a/o, n/u, r/v, i/l, m/n, e/c); JANGAN mengganti atau menebak menjadi nama umum lain.\n"
             "   - Jangan memasukkan teks label cetak (seperti 'Nama', 'Kelas', 'Mapel', nama sekolah, atau nama guru) ke dalam detected_student_name.\n"
             "   - Untuk detected_student_number, isi HANYA nomor absen/nomor peserta jika tertulis (bukan nama kelas seperti '8B' dan bukan tanggal). Kosongkan '' jika tidak tertulis.\n"
         )
-    )
 
     intro_line = (
-        "Tolong bantu saya sebagai guru mengoreksi foto lembar jawaban latihan siswa berikut secara objektif sesuai rubrik penilaian.\n"
+        "Tolong bantu saya sebagai guru memeriksa jawaban soal pada foto lembar latihan berikut sesuai rubrik penilaian.\n"
         if include_json_schema
         else "Kamu adalah asisten guru Indonesia yang teliti mengoreksi foto lembar jawaban siswa tulisan tangan.\n"
     )

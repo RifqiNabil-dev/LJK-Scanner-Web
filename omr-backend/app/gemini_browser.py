@@ -14,7 +14,10 @@ logger = logging.getLogger("omr-backend")
 GEMINI_APP_URL = "https://gemini.google.com/app"
 DEFAULT_PROFILE_DIR = "/opt/gemini-profile"
 DEFAULT_MAX_SCANS_PER_SESSION = 12
-DEFAULT_RESPONSE_TIMEOUT_SECONDS = 150
+DEFAULT_RESPONSE_TIMEOUT_SECONDS = 120
+DEFAULT_MEDIUM_TIMEOUT_SECONDS = 120
+DEFAULT_MEDIUM_FIRST_JSON_TIMEOUT_SECONDS = 85
+DEFAULT_MAX_ATTEMPTS = 2
 CHROME_CRASH_LOCK_FILES = ("SingletonLock", "SingletonSocket", "SingletonCookie")
 
 ScanType = Literal["answer_key", "student"]
@@ -93,9 +96,29 @@ class GeminiWebScanner:
                 minimum=30,
             )
         )
+        self.medium_timeout_seconds = float(
+            _env_int(
+                "GEMINI_MEDIUM_TIMEOUT_SECONDS",
+                DEFAULT_MEDIUM_TIMEOUT_SECONDS,
+                minimum=25,
+            )
+        )
+        self.medium_first_json_timeout_seconds = float(
+            _env_int(
+                "GEMINI_MEDIUM_FIRST_JSON_TIMEOUT_SECONDS",
+                DEFAULT_MEDIUM_FIRST_JSON_TIMEOUT_SECONDS,
+                minimum=20,
+            )
+        )
+        self.max_attempts = _env_int(
+            "GEMINI_MAX_ATTEMPTS",
+            DEFAULT_MAX_ATTEMPTS,
+            minimum=1,
+        )
         self.thinking_mode = (
             os.getenv("GEMINI_THINKING_MODE", "Medium").strip() or "Medium"
         )
+        self.active_thinking_mode: str = self.thinking_mode
 
         self.playwright: Any = None
         self.context: Any = None
@@ -559,6 +582,7 @@ class GeminiWebScanner:
 
         await self._dismiss_overlays()
         await self._select_thinking_mode(thinking_mode)
+        self.active_thinking_mode = thinking_mode
         self.student_scan_count = 0
         self.force_new_chat = False
 
@@ -802,12 +826,36 @@ class GeminiWebScanner:
                 continue
         return False
 
+    async def _stop_generation(self) -> None:
+        """Klik tombol Stop / Hentikan respons jika Gemini sedang macet memproses."""
+        if self.page is None or self.page.is_closed():
+            return
+        stop_selectors = (
+            'button[aria-label*="Stop" i]',
+            'button[aria-label*="Hentikan" i]',
+            'button[aria-label*="Berhenti" i]',
+            'button[mattooltip*="Stop" i]',
+            'button[mattooltip*="Hentikan" i]',
+            'button[mattooltip*="Berhenti" i]',
+            'button.send-button.stop',
+        )
+        for selector in stop_selectors:
+            try:
+                loc = self.page.locator(selector).first
+                if await loc.count() > 0 and await loc.is_visible():
+                    await loc.click(timeout=3_000)
+                    await self.page.wait_for_timeout(400)
+                    return
+            except Exception:
+                continue
+
     async def _send_prompt_and_wait(
         self,
         prompt: str,
         prev_selector: str,
         prev_count: int,
         timeout_seconds: float | None = None,
+        first_json_timeout_seconds: float | None = None,
     ) -> str:
         """Isi kotak input Gemini, tunggu unggahan siap & kirim, lalu tunggu respons selesai."""
         if self.page is None:
@@ -891,6 +939,20 @@ class GeminiWebScanner:
 
             if generating:
                 saw_generation = True
+                # Deteksi dini macet saat fase thinking (mis. Medium belum menulis '{' sama sekali)
+                if (
+                    first_json_timeout_seconds is not None
+                    and (time.monotonic() - loop_started) >= first_json_timeout_seconds
+                    and "{" not in current_text
+                ):
+                    logger.warning(
+                        "Gemini Web tidak kunjung mulai menulis JSON dalam %d detik (masih di fase thinking); menghentikan proses.",
+                        int(first_json_timeout_seconds),
+                    )
+                    await self._stop_generation()
+                    raise TimeoutError(
+                        f"Gemini Web macet di fase berpikir lebih dari {int(first_json_timeout_seconds)} detik."
+                    )
                 # Pengaman: jika selector Stop false-positive tapi JSON lengkap sudah stabil >= 8 detik
                 if (
                     current_text
@@ -1102,13 +1164,31 @@ class GeminiWebScanner:
             raise ValueError("JSON dari Gemini Web harus berupa objek (dictionary).")
         return parsed
 
+    async def _execute_single_scan(
+        self,
+        image_path: str,
+        enforced_prompt: str,
+        timeout_seconds: float,
+        first_json_timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        prev_selector, prev_count = await self._get_response_elements()
+        await self._upload_image(image_path)
+        raw_response = await self._send_prompt_and_wait(
+            enforced_prompt,
+            prev_selector=prev_selector,
+            prev_count=prev_count,
+            timeout_seconds=timeout_seconds,
+            first_json_timeout_seconds=first_json_timeout_seconds,
+        )
+        return self._extract_json_dict(raw_response)
+
     async def scan_image(
         self,
         image_path: str,
         prompt: str,
         scan_type: ScanType = "student",
     ) -> dict[str, Any]:
-        """Pindai gambar via Gemini Web dengan antrean lock berurutan dan manajemen sesi otomatis."""
+        """Pindai gambar via Gemini Web dengan antrean lock, manajemen sesi, dan auto-downgrade Medium -> Low jika macet."""
         if self.page is None or self.page.is_closed():
             raise RuntimeError("Browser Gemini Web belum aktif atau telah tertutup.")
 
@@ -1139,15 +1219,48 @@ class GeminiWebScanner:
                             "Sesi akun Google terputus (logout) — silakan login ulang via VNC"
                         )
 
-                prev_selector, prev_count = await self._get_response_elements()
-                await self._upload_image(image_path)
-                raw_response = await self._send_prompt_and_wait(
-                    enforced_prompt,
-                    prev_selector=prev_selector,
-                    prev_count=prev_count,
-                    timeout_seconds=self.response_timeout_seconds,
-                )
-                result = self._extract_json_dict(raw_response)
+                result: dict[str, Any] | None = None
+                last_attempt_error: Exception | None = None
+
+                for attempt in range(1, self.max_attempts + 1):
+                    if attempt > 1:
+                        logger.warning(
+                            "Percobaan #%d di mode '%s' gagal (%s) — menghentikan respons, membuka chat baru, dan mencoba percobaan #%d/%d.",
+                            attempt - 1,
+                            self.active_thinking_mode,
+                            last_attempt_error,
+                            attempt,
+                            self.max_attempts,
+                        )
+                        await self._stop_generation()
+                        await self._start_fresh_chat(thinking_mode=self.thinking_mode)
+
+                    is_medium_active = self.active_thinking_mode.strip().lower() == "medium"
+                    try:
+                        result = await self._execute_single_scan(
+                            image_path=image_path,
+                            enforced_prompt=enforced_prompt,
+                            timeout_seconds=(
+                                self.medium_timeout_seconds
+                                if is_medium_active
+                                else self.response_timeout_seconds
+                            ),
+                            first_json_timeout_seconds=(
+                                self.medium_first_json_timeout_seconds
+                                if is_medium_active
+                                else None
+                            ),
+                        )
+                        break
+                    except (TimeoutError, ValueError) as exc:
+                        last_attempt_error = exc
+                        if not self.is_logged_in or attempt >= self.max_attempts:
+                            raise
+
+                if result is None:
+                    raise last_attempt_error or RuntimeError(
+                        "Gagal mendapatkan hasil pemindaian dari Gemini Web."
+                    )
 
                 if scan_type == "student":
                     self.student_scan_count += 1

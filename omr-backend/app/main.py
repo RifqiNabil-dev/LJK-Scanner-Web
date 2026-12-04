@@ -833,7 +833,11 @@ async def scan_ai_sheet(
             )
 
         try:
-            web_prompt = build_grading_prompt(rubric, include_json_schema=True)
+            web_prompt = build_grading_prompt(
+                rubric,
+                include_json_schema=True,
+                skip_header_identity=header_task is not None,
+            )
             raw_web = await _scan_via_gemini_web(
                 ai_jpeg_bytes, web_prompt, scan_type="student"
             )
