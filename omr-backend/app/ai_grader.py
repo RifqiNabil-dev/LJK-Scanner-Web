@@ -316,9 +316,7 @@ def _generate_with_fallback(
     raise RuntimeError("Tidak ada model Gemini yang dikonfigurasi.")
 
 
-def extract_answer_key_from_image(jpeg_bytes: bytes) -> ExtractedKeyResponse:
-    client, types = _create_client()
-
+def build_extract_key_prompt(include_json_schema: bool = False) -> str:
     prompt = (
         "Kamu adalah asisten guru Indonesia yang sangat teliti membaca foto lembar kunci jawaban tulisan tangan.\n"
         "Ekstrak seluruh kunci jawaban dari gambar ini ke JSON terstruktur.\n"
@@ -331,27 +329,64 @@ def extract_answer_key_from_image(jpeg_bytes: bytes) -> ExtractedKeyResponse:
         "Jangan lewatkan nomor yang memiliki jawaban. Jika ada nomor uraian kosong tanpa kunci, jangan dimasukkan.\n"
         "Juga baca MATA PELAJARAN di bagian atas jika tertulis."
     )
+    if include_json_schema:
+        prompt = (
+            f"{SYSTEM_KEY_INSTRUCTION}\n\n"
+            f"{prompt}\n\n"
+            "ATURAN OUTPUT WAJIB: Kembalikan HANYA JSON mentah yang valid tanpa blok markdown ```json "
+            "dan tanpa teks pengantar/penutup, dengan struktur persis berikut:\n"
+            "{\n"
+            '  "detected_subject": "string (kosongkan jika tidak ada)",\n'
+            '  "items": [\n'
+            "    {\n"
+            '      "number": "1",\n'
+            '      "section": "pg | pg_kompleks | isian | menjodohkan | uraian",\n'
+            '      "expected_answer": "string",\n'
+            '      "max_points": 1\n'
+            "    }\n"
+            "  ]\n"
+            "}"
+        )
+    return prompt
 
-    contents: List[Any] = [
-        types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
-        prompt,
-    ]
 
-    response = _generate_with_fallback(
-        client=client,
-        types=types,
-        models=get_key_models(),
-        contents=contents,
-        response_schema=_GeminiExtractedKey,
-        system_instruction=SYSTEM_KEY_INSTRUCTION,
-    )
+def _sanitize_raw_key_dict(payload: dict[str, Any]) -> dict[str, Any]:
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list):
+        raise ValueError("JSON hasil ekstraksi tidak memiliki daftar 'items' yang valid.")
+    sanitized_items = []
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        section = str(entry.get("section") or "pg").strip().lower()
+        if section not in DEFAULT_POINTS_BY_SECTION:
+            section = "isian"
+        raw_pts = entry.get("max_points")
+        try:
+            pts = float(raw_pts) if raw_pts is not None else DEFAULT_POINTS_BY_SECTION[section]
+        except (TypeError, ValueError):
+            pts = DEFAULT_POINTS_BY_SECTION[section]
+        sanitized_items.append(
+            {
+                "number": str(entry.get("number") or "").strip(),
+                "section": section,
+                "expected_answer": str(entry.get("expected_answer") or "").strip(),
+                "max_points": pts,
+            }
+        )
+    return {
+        "detected_subject": str(payload.get("detected_subject") or "").strip(),
+        "items": sanitized_items,
+    }
 
-    if response.parsed is not None:
-        raw: _GeminiExtractedKey = response.parsed
-    elif response.text:
-        raw = _GeminiExtractedKey.model_validate_json(response.text)
+
+def normalize_extracted_key(
+    raw_input: _GeminiExtractedKey | dict[str, Any],
+) -> ExtractedKeyResponse:
+    if isinstance(raw_input, dict):
+        raw = _GeminiExtractedKey.model_validate(_sanitize_raw_key_dict(raw_input))
     else:
-        raise ValueError("AI tidak mengembalikan hasil ekstraksi kunci jawaban.")
+        raw = raw_input
 
     clean_items: List[RubricItem] = []
     seen_numbers = set()
@@ -377,6 +412,35 @@ def extract_answer_key_from_image(jpeg_bytes: bytes) -> ExtractedKeyResponse:
         detected_subject=raw.detected_subject.strip()[:120],
         items=clean_items,
     )
+
+
+def extract_answer_key_from_image(jpeg_bytes: bytes) -> ExtractedKeyResponse:
+    client, types = _create_client()
+
+    prompt = build_extract_key_prompt(include_json_schema=False)
+
+    contents: List[Any] = [
+        types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+        prompt,
+    ]
+
+    response = _generate_with_fallback(
+        client=client,
+        types=types,
+        models=get_key_models(),
+        contents=contents,
+        response_schema=_GeminiExtractedKey,
+        system_instruction=SYSTEM_KEY_INSTRUCTION,
+    )
+
+    if response.parsed is not None:
+        raw: _GeminiExtractedKey = response.parsed
+    elif response.text:
+        raw = _GeminiExtractedKey.model_validate_json(response.text)
+    else:
+        raise ValueError("AI tidak mengembalikan hasil ekstraksi kunci jawaban.")
+
+    return normalize_extracted_key(raw)
 
 
 _STANDALONE_CHOICE_RE = re.compile(r"(?<![A-Za-z])([A-Ea-e])(?![A-Za-z])")
@@ -467,12 +531,13 @@ def _grade_objective_item(
     )
 
 
-def grade_sheet_with_ai(
-    jpeg_bytes: bytes,
-    rubric: List[RubricItem],
-) -> AiScanDraftModel:
-    client, types = _create_client()
+_VALID_AI_STATUSES = {"CORRECT", "PARTIAL", "WRONG", "BLANK", "AMBIGUOUS"}
 
+
+def build_grading_prompt(
+    rubric: List[RubricItem],
+    include_json_schema: bool = False,
+) -> str:
     # Blind reading untuk PG & PG Kompleks: sembunyikan expected_answer agar AI tidak bias mengintip kunci
     prompt_rubric = [
         (
@@ -514,28 +579,97 @@ def grade_sheet_with_ai(
         f"RUBRIK SOAL:\n{rubric_json}"
     )
 
-    contents: List[Any] = [
-        types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
-        prompt,
-    ]
+    if include_json_schema:
+        prompt = (
+            f"{SYSTEM_GRADING_INSTRUCTION}\n\n"
+            f"{prompt}\n\n"
+            "ATURAN OUTPUT WAJIB: Kembalikan HANYA JSON mentah yang valid tanpa blok markdown ```json "
+            "dan tanpa teks pengantar/penutup, dengan struktur persis berikut:\n"
+            "{\n"
+            '  "detected_student_name": "string (kosongkan jika tidak ada)",\n'
+            '  "detected_student_number": "string (kosongkan jika tidak ada)",\n'
+            '  "items": [\n'
+            "    {\n"
+            '      "number": "1",\n'
+            '      "section": "pg | pg_kompleks | isian | menjodohkan | uraian",\n'
+            '      "expected_answer": "string",\n'
+            '      "student_answer": "string",\n'
+            '      "points_awarded": 0,\n'
+            '      "max_points": 1,\n'
+            '      "status": "CORRECT | PARTIAL | WRONG | BLANK | AMBIGUOUS",\n'
+            '      "reason": "string"\n'
+            "    }\n"
+            "  ]\n"
+            "}"
+        )
+    return prompt
 
-    response = _generate_with_fallback(
-        client=client,
-        types=types,
-        models=get_scan_models(),
-        contents=contents,
-        response_schema=_GeminiScanDraft,
-        system_instruction=SYSTEM_GRADING_INSTRUCTION,
-    )
 
-    if response.parsed is not None:
-        raw: _GeminiScanDraft = response.parsed
-    elif response.text:
-        raw = _GeminiScanDraft.model_validate_json(response.text)
-    else:
-        raise ValueError("AI tidak mengembalikan hasil koreksi lembar jawaban.")
+def _sanitize_raw_draft_dict(
+    payload: dict[str, Any],
+    rubric_lookup: dict[str, RubricItem],
+) -> dict[str, Any]:
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list):
+        raise ValueError("JSON hasil koreksi tidak memiliki daftar 'items' yang valid.")
+    sanitized_items = []
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        num = str(entry.get("number") or "").strip()
+        ref = rubric_lookup.get(num)
+        section = (
+            ref.section
+            if ref is not None
+            else str(entry.get("section") or "isian").strip().lower()
+        )
+        if section not in DEFAULT_POINTS_BY_SECTION:
+            section = "isian"
+        raw_status = str(entry.get("status") or "WRONG").strip().upper()
+        status = raw_status if raw_status in _VALID_AI_STATUSES else "AMBIGUOUS"
+        try:
+            awarded = float(entry.get("points_awarded") or 0.0)
+        except (TypeError, ValueError):
+            awarded = 0.0
+        try:
+            max_pts = float(
+                entry.get("max_points")
+                if entry.get("max_points") is not None
+                else (ref.max_points if ref is not None else 1.0)
+            )
+        except (TypeError, ValueError):
+            max_pts = ref.max_points if ref is not None else 1.0
+        sanitized_items.append(
+            {
+                "number": num,
+                "section": section,
+                "expected_answer": str(entry.get("expected_answer") or ""),
+                "student_answer": str(entry.get("student_answer") or ""),
+                "points_awarded": awarded,
+                "max_points": max_pts,
+                "status": status,
+                "reason": str(entry.get("reason") or ""),
+            }
+        )
+    return {
+        "detected_student_name": str(payload.get("detected_student_name") or "").strip(),
+        "detected_student_number": str(payload.get("detected_student_number") or "").strip(),
+        "items": sanitized_items,
+    }
 
+
+def normalize_graded_draft(
+    raw_input: _GeminiScanDraft | dict[str, Any],
+    rubric: List[RubricItem],
+) -> AiScanDraftModel:
     rubric_lookup = {item.number: item for item in rubric}
+    if isinstance(raw_input, dict):
+        raw = _GeminiScanDraft.model_validate(
+            _sanitize_raw_draft_dict(raw_input, rubric_lookup)
+        )
+    else:
+        raw = raw_input
+
     clean_items: List[AiGradedItem] = []
     for item in raw.items:
         num = item.number.strip()[:16]
@@ -579,11 +713,46 @@ def grade_sheet_with_ai(
             )
         )
 
+    if rubric and not clean_items:
+        raise ValueError("AI tidak mengembalikan rincian nilai soal yang sesuai rubrik.")
+
     return AiScanDraftModel(
         detected_student_name=raw.detected_student_name.strip()[:120],
         detected_student_number=raw.detected_student_number.strip()[:40],
         items=clean_items,
     )
+
+
+def grade_sheet_with_ai(
+    jpeg_bytes: bytes,
+    rubric: List[RubricItem],
+) -> AiScanDraftModel:
+    client, types = _create_client()
+
+    prompt = build_grading_prompt(rubric, include_json_schema=False)
+
+    contents: List[Any] = [
+        types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+        prompt,
+    ]
+
+    response = _generate_with_fallback(
+        client=client,
+        types=types,
+        models=get_scan_models(),
+        contents=contents,
+        response_schema=_GeminiScanDraft,
+        system_instruction=SYSTEM_GRADING_INSTRUCTION,
+    )
+
+    if response.parsed is not None:
+        raw: _GeminiScanDraft = response.parsed
+    elif response.text:
+        raw = _GeminiScanDraft.model_validate_json(response.text)
+    else:
+        raise ValueError("AI tidak mengembalikan hasil koreksi lembar jawaban.")
+
+    return normalize_graded_draft(raw, rubric)
 
 
 def summarize_ai_grades(

@@ -1,0 +1,711 @@
+import asyncio
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import time
+from typing import Any, Literal
+
+import httpx
+
+logger = logging.getLogger("omr-backend")
+
+GEMINI_APP_URL = "https://gemini.google.com/app"
+DEFAULT_PROFILE_DIR = "/opt/gemini-profile"
+DEFAULT_MAX_SCANS_PER_SESSION = 12
+RESPONSE_TIMEOUT_SECONDS = 60.0
+CHROME_CRASH_LOCK_FILES = ("SingletonLock", "SingletonSocket", "SingletonCookie")
+
+ScanType = Literal["answer_key", "student"]
+
+_JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
+_SIGN_IN_TEXT_RE = re.compile(r"^\s*(sign\s*in|log\s*in|masuk)\s*$", re.IGNORECASE)
+_LOW_MODE_RE = re.compile(r"\blow\b", re.IGNORECASE)
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.getenv(name, "").strip()
+    if raw.isdigit():
+        return max(minimum, int(raw))
+    return default
+
+
+async def send_telegram_alert(message: str) -> bool:
+    """Kirim notifikasi Telegram ke admin jika TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID diatur."""
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not bot_token or not chat_id:
+        logger.debug("Konfigurasi Telegram belum diisi; notifikasi dilewati.")
+        return False
+
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": message,
+        "disable_web_page_preview": True,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(url, json=payload)
+            if resp.status_code >= 400:
+                logger.warning(
+                    "Gagal mengirim notifikasi Telegram (HTTP %s): %s",
+                    resp.status_code,
+                    resp.text[:200],
+                )
+                return False
+        return True
+    except Exception as exc:
+        logger.warning("Kesalahan jaringan saat mengirim notifikasi Telegram: %s", exc)
+        return False
+
+
+class GeminiWebScanner:
+    """Mesin pemindai lembar jawaban berbasis Playwright Persistent Browser (Gemini App)."""
+
+    def __init__(
+        self,
+        profile_dir: str | None = None,
+        max_scans_per_session: int | None = None,
+    ) -> None:
+        self.profile_dir = (
+            profile_dir
+            or os.getenv("GEMINI_PROFILE_DIR", DEFAULT_PROFILE_DIR).strip()
+            or DEFAULT_PROFILE_DIR
+        )
+        self.max_scans_per_session = (
+            max(1, max_scans_per_session)
+            if max_scans_per_session is not None
+            else _env_int("GEMINI_MAX_SCANS_PER_SESSION", DEFAULT_MAX_SCANS_PER_SESSION)
+        )
+
+        self.playwright: Any = None
+        self.context: Any = None
+        self.page: Any = None
+
+        self.lock = asyncio.Lock()
+        self.is_logged_in: bool = False
+        self.fallback_alert_sent: bool = False
+        self.student_scan_count: int = 0
+        self.force_new_chat: bool = True
+
+    def _cleanup_crash_locks(self) -> None:
+        """Hapus file sisa crash Chrome agar profil persisten bisa start ulang pasca mati listrik."""
+        profile_path = Path(self.profile_dir)
+        profile_path.mkdir(parents=True, exist_ok=True)
+        for filename in CHROME_CRASH_LOCK_FILES:
+            target = profile_path / filename
+            # Gunakan lexists/is_symlink karena SingletonLock di Linux biasanya berupa symlink
+            if target.is_symlink() or target.exists():
+                try:
+                    target.unlink(missing_ok=True)
+                    logger.info("Membersihkan file lock sisa crash Chrome: %s", target)
+                except OSError as exc:
+                    logger.warning("Gagal menghapus %s: %s", target, exc)
+
+    async def start(self) -> None:
+        """Inisialisasi Playwright Persistent Context hemat RAM dengan 1 tab persisten."""
+        async with self.lock:
+            if self.context is not None and self.page is not None and not self.page.is_closed():
+                return
+
+            try:
+                from playwright.async_api import async_playwright  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Paket 'playwright' belum terpasang. Jalankan: pip install playwright"
+                ) from exc
+
+            self._cleanup_crash_locks()
+
+            self.playwright = await async_playwright().start()
+            try:
+                self.context = await self.playwright.chromium.launch_persistent_context(
+                    user_data_dir=self.profile_dir,
+                    channel="chrome",
+                    headless=False,
+                    viewport={"width": 1280, "height": 800},
+                    args=[
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-gpu",
+                        "--disable-blink-features=AutomationControlled",
+                    ],
+                )
+            except Exception:
+                await self.playwright.stop()
+                self.playwright = None
+                raise
+
+            pages = list(self.context.pages)
+            if pages:
+                self.page = pages[0]
+                for extra_page in pages[1:]:
+                    try:
+                        await extra_page.close()
+                    except Exception:
+                        pass
+            else:
+                self.page = await self.context.new_page()
+
+            self.force_new_chat = True
+            self.student_scan_count = 0
+            logger.info(
+                "GeminiWebScanner browser dimulai (profile=%s, max_scans_per_session=%d)",
+                self.profile_dir,
+                self.max_scans_per_session,
+            )
+
+    async def stop(self) -> None:
+        """Tutup browser persisten dan Playwright dengan rapi."""
+        async with self.lock:
+            if self.context is not None:
+                try:
+                    await self.context.close()
+                except Exception as exc:
+                    logger.warning("Kesalahan saat menutup context browser Gemini: %s", exc)
+                self.context = None
+                self.page = None
+            if self.playwright is not None:
+                try:
+                    await self.playwright.stop()
+                except Exception as exc:
+                    logger.warning("Kesalahan saat menghentikan Playwright: %s", exc)
+                self.playwright = None
+            self.is_logged_in = False
+
+    async def notify_fallback(self, reason: str) -> None:
+        """Kirim peringatan Telegram 1x (anti-spam) saat sistem beralih ke fallback AI Studio."""
+        clean_reason = " ".join(reason.strip().split())[:280] or "Kesalahan tidak diketahui"
+        if self.fallback_alert_sent:
+            logger.info(
+                "Fallback AI Studio aktif (notifikasi Telegram sudah dikirim sebelumnya): %s",
+                clean_reason,
+            )
+            return
+
+        self.fallback_alert_sent = True
+        message = (
+            "⚠️ [Ruang Koreksi] Beralih ke Model Cadangan (Google AI Studio)\n\n"
+            f"Alasan: {clean_reason}\n"
+            "Pemindaian sementara menggunakan Google AI Studio (akurasi tulisan tangan lebih rendah dari Gemini App)."
+        )
+        sent = await send_telegram_alert(message)
+        logger.warning(
+            "Fallback ke AI Studio dipicu (telegram_sent=%s): %s",
+            sent,
+            clean_reason,
+        )
+
+    async def _has_sign_in_prompt(self) -> bool:
+        """Deteksi keberadaan tombol/tautan Sign in / Login yang terlihat di halaman."""
+        if self.page is None or self.page.is_closed():
+            return True
+
+        selectors = (
+            'a[href*="accounts.google.com/ServiceLogin"]',
+            'a[href*="accounts.google.com/v3/signin"]',
+            'button:has-text("Sign in")',
+            'a:has-text("Sign in")',
+            'button:has-text("Login")',
+            'a:has-text("Login")',
+            'button:has-text("Masuk")',
+            'a:has-text("Masuk")',
+        )
+        for selector in selectors:
+            try:
+                locator = self.page.locator(selector)
+                count = await locator.count()
+                for idx in range(min(count, 3)):
+                    item = locator.nth(idx)
+                    if not await item.is_visible():
+                        continue
+                    if "accounts.google.com" in selector:
+                        return True
+                    text = (await item.inner_text() or "").strip()
+                    if _SIGN_IN_TEXT_RE.match(text):
+                        return True
+            except Exception:
+                continue
+        return False
+
+    async def _check_logged_in(self, navigate_if_blank: bool = True) -> bool:
+        """Periksa status login sesi Gemini Web; kirim peringatan Telegram jika terputus."""
+        if self.page is None or self.page.is_closed():
+            self.is_logged_in = False
+            await self.notify_fallback(
+                "Browser Gemini Web belum aktif — beralih ke AI Studio"
+            )
+            return False
+
+        try:
+            current_url = (self.page.url or "").strip()
+            if navigate_if_blank and (
+                not current_url
+                or current_url == "about:blank"
+                or ("gemini.google.com" not in current_url and "accounts.google.com" not in current_url)
+            ):
+                await self.page.goto(
+                    GEMINI_APP_URL,
+                    wait_until="domcontentloaded",
+                    timeout=30_000,
+                )
+                await self.page.wait_for_timeout(1500)
+                current_url = (self.page.url or "").strip()
+
+            if "accounts.google.com" in current_url.lower():
+                self.is_logged_in = False
+                await self.notify_fallback(
+                    "Sesi akun Google terputus (logout) — silakan login ulang via VNC"
+                )
+                return False
+
+            if await self._has_sign_in_prompt():
+                self.is_logged_in = False
+                await self.notify_fallback(
+                    "Sesi akun Google terputus (logout) — silakan login ulang via VNC"
+                )
+                return False
+
+            self.is_logged_in = True
+            return True
+        except Exception as exc:
+            self.is_logged_in = False
+            await self.notify_fallback(f"Gagal memeriksa sesi Gemini Web: {exc}")
+            return False
+
+    async def _select_thinking_mode(self, thinking_mode: str = "Medium") -> None:
+        """Ubah mode berpikir dari bawaan 'Low' ke target thinking_mode secara aman."""
+        if self.page is None:
+            return
+        try:
+            # Tunggu sejenak agar toolbar input selesai dirender
+            try:
+                await self.page.locator('div[contenteditable="true"]').first.wait_for(
+                    state="visible",
+                    timeout=10_000,
+                )
+            except Exception:
+                pass
+
+            mode_trigger = None
+            trigger_candidates = (
+                self.page.get_by_role("button", name=_LOW_MODE_RE),
+                self.page.locator('[aria-haspopup="menu"]:has-text("Low")'),
+                self.page.locator('[aria-haspopup="listbox"]:has-text("Low")'),
+                self.page.locator('button:has-text("Low")'),
+            )
+            for candidate in trigger_candidates:
+                try:
+                    if await candidate.count() > 0 and await candidate.first.is_visible():
+                        mode_trigger = candidate.first
+                        break
+                except Exception:
+                    continue
+
+            if mode_trigger is None:
+                logger.debug(
+                    "Dropdown mode berpikir 'Low' tidak ditemukan; lanjutkan dengan mode aktif."
+                )
+                return
+
+            await mode_trigger.click(timeout=5_000)
+            await self.page.wait_for_timeout(350)
+
+            target_re = re.compile(rf"\b{re.escape(thinking_mode)}\b", re.IGNORECASE)
+            option_candidates = (
+                self.page.get_by_role("menuitem", name=target_re),
+                self.page.get_by_role("menuitemradio", name=target_re),
+                self.page.get_by_role("option", name=target_re),
+                self.page.locator(f'button:has-text("{thinking_mode}")'),
+                self.page.locator(f'[role="menu"] :text("{thinking_mode}")'),
+            )
+            for option in option_candidates:
+                try:
+                    if await option.count() > 0 and await option.first.is_visible():
+                        await option.first.click(timeout=5_000)
+                        await self.page.wait_for_timeout(250)
+                        logger.info("Mode berpikir Gemini Web disetel ke '%s'.", thinking_mode)
+                        return
+                except Exception:
+                    continue
+
+            # Tutup menu jika opsi target tidak ditemukan agar tidak menghalangi input
+            await self.page.keyboard.press("Escape")
+            logger.warning(
+                "Opsi mode berpikir '%s' tidak ditemukan di menu dropdown.",
+                thinking_mode,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Gagal mengganti mode berpikir ke '%s' (tetap melanjutkan scan): %s",
+                thinking_mode,
+                exc,
+            )
+
+    async def _start_fresh_chat(self, thinking_mode: str = "Medium") -> None:
+        """Mulai chat baru di tab yang sama untuk membersihkan memori DOM & atur thinking mode."""
+        if self.page is None or self.page.is_closed():
+            raise RuntimeError("Tab browser Gemini Web tidak tersedia.")
+
+        await self.page.goto(
+            GEMINI_APP_URL,
+            wait_until="domcontentloaded",
+            timeout=30_000,
+        )
+        await self.page.wait_for_timeout(1200)
+
+        logged_in = await self._check_logged_in(navigate_if_blank=False)
+        if not logged_in:
+            raise RuntimeError(
+                "Sesi akun Google terputus (logout) — silakan login ulang via VNC"
+            )
+
+        await self._select_thinking_mode(thinking_mode)
+        self.student_scan_count = 0
+        self.force_new_chat = False
+
+    async def _upload_image(self, image_path: str) -> None:
+        """Unggah file gambar melalui input[type=file] atau fallback tombol unggah Gemini."""
+        if self.page is None:
+            raise RuntimeError("Tab browser Gemini Web tidak tersedia.")
+
+        file_input = self.page.locator('input[type="file"]')
+        uploaded = False
+
+        if await file_input.count() > 0:
+            await file_input.first.set_input_files(image_path)
+            uploaded = True
+        else:
+            upload_button_selectors = (
+                'button[aria-label*="Upload" i]',
+                'button[aria-label*="Unggah" i]',
+                'button[aria-label*="Add file" i]',
+                'button[aria-label*="Tambah file" i]',
+                'button[aria-label*="Add image" i]',
+                'button[aria-label*="Tambah gambar" i]',
+                'button[aria-label*="Open upload" i]',
+                'button.upload-card-button',
+                'button[mattooltip*="Upload" i]',
+                'button[mattooltip*="Unggah" i]',
+            )
+            clicked_trigger = False
+            for selector in upload_button_selectors:
+                try:
+                    btn = self.page.locator(selector).first
+                    if await btn.count() > 0 and await btn.is_visible():
+                        await btn.click(timeout=5_000)
+                        clicked_trigger = True
+                        await self.page.wait_for_timeout(400)
+                        break
+                except Exception:
+                    continue
+
+            if await file_input.count() > 0:
+                await file_input.first.set_input_files(image_path)
+                uploaded = True
+            elif clicked_trigger:
+                menu_item_selectors = (
+                    'button:has-text("Upload files")',
+                    'button:has-text("Upload file")',
+                    'button:has-text("Unggah file")',
+                    'button:has-text("Upload from computer")',
+                    'button:has-text("Unggah dari komputer")',
+                    '[role="menuitem"]:has-text("Upload")',
+                    '[role="menuitem"]:has-text("Unggah")',
+                )
+                for menu_sel in menu_item_selectors:
+                    try:
+                        menu_btn = self.page.locator(menu_sel).first
+                        if await menu_btn.count() > 0 and await menu_btn.is_visible():
+                            async with self.page.expect_file_chooser(timeout=5_000) as fc_info:
+                                await menu_btn.click(timeout=5_000)
+                            file_chooser = await fc_info.value
+                            await file_chooser.set_files(image_path)
+                            uploaded = True
+                            break
+                    except Exception:
+                        continue
+
+        if not uploaded:
+            raise RuntimeError(
+                "Elemen unggah gambar (input[type='file']) tidak ditemukan di halaman Gemini."
+            )
+
+        # Tunggu preview gambar siap di DOM
+        preview_selectors = (
+            'img[src^="blob:"]',
+            'img[src^="data:image"]',
+            '[data-test-id*="image-preview"]',
+            'uploader-file-preview',
+            '.file-preview',
+        )
+        preview_ready = False
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            for selector in preview_selectors:
+                try:
+                    loc = self.page.locator(selector)
+                    if await loc.count() > 0 and await loc.last.is_visible():
+                        preview_ready = True
+                        break
+                except Exception:
+                    continue
+            if preview_ready:
+                break
+            await self.page.wait_for_timeout(250)
+
+        # Jeda singkat agar unggahan gambar benar-benar selesai sebelum menekan Enter
+        await self.page.wait_for_timeout(1000 if preview_ready else 2000)
+
+    async def _get_response_elements(self) -> tuple[str, int]:
+        """Temukan selector elemen respons model dan jumlah respons yang sudah ada."""
+        if self.page is None:
+            return ("model-response", 0)
+        for selector in (
+            "model-response",
+            ".model-response-text",
+            '[data-message-author-role="model"]',
+        ):
+            try:
+                count = await self.page.locator(selector).count()
+                if count > 0:
+                    return (selector, count)
+            except Exception:
+                continue
+        return ("model-response", 0)
+
+    async def _is_generating(self) -> bool:
+        """Cek apakah tombol Stop / Hentikan sedang tampil di layar."""
+        if self.page is None:
+            return False
+        stop_selectors = (
+            'button[aria-label*="Stop" i]',
+            'button[aria-label*="Hentikan" i]',
+            'button[aria-label*="Berhenti" i]',
+            'button[mattooltip*="Stop" i]',
+            'button[mattooltip*="Hentikan" i]',
+            '.stop-icon',
+        )
+        for selector in stop_selectors:
+            try:
+                loc = self.page.locator(selector)
+                if await loc.count() > 0 and await loc.first.is_visible():
+                    return True
+            except Exception:
+                continue
+        return False
+
+    async def _read_latest_response_text(self, selector: str, min_count: int) -> str:
+        """Ambil teks dari respons terbaru AI."""
+        if self.page is None:
+            return ""
+
+        candidate_selectors = (
+            [selector]
+            if min_count > 1
+            else [selector]
+            + [
+                s
+                for s in (
+                    "model-response",
+                    ".model-response-text",
+                    '[data-message-author-role="model"]',
+                )
+                if s != selector
+            ]
+        )
+        for sel in candidate_selectors:
+            try:
+                loc = self.page.locator(sel)
+                count = await loc.count()
+                if count >= max(1, min_count):
+                    latest = loc.nth(count - 1)
+                    # Prioritaskan isi markdown/teks respons jika ada di dalam <model-response>
+                    for inner_sel in (
+                        ".markdown",
+                        "message-content",
+                        ".response-content",
+                    ):
+                        inner = latest.locator(inner_sel)
+                        if await inner.count() > 0:
+                            text = (await inner.last.inner_text() or "").strip()
+                            if text:
+                                return text
+                    text = (await latest.inner_text() or "").strip()
+                    if text:
+                        return text
+            except Exception:
+                continue
+        return ""
+
+    async def _send_prompt_and_wait(
+        self,
+        prompt: str,
+        prev_selector: str,
+        prev_count: int,
+        timeout_seconds: float = RESPONSE_TIMEOUT_SECONDS,
+    ) -> str:
+        """Isi kotak input Gemini, tekan Enter, dan tunggu respons hingga selesai."""
+        if self.page is None:
+            raise RuntimeError("Tab browser Gemini Web tidak tersedia.")
+
+        editor = self.page.locator(
+            'div[contenteditable="true"][role="textbox"], .ql-editor[contenteditable="true"], div[contenteditable="true"]'
+        ).first
+        await editor.wait_for(state="visible", timeout=15_000)
+        await editor.click(timeout=5_000)
+        await editor.fill(prompt)
+        await self.page.wait_for_timeout(250)
+        await editor.press("Enter")
+
+        # Fallback klik tombol kirim jika Enter hanya membuat baris baru
+        await self.page.wait_for_timeout(500)
+        if not await self._is_generating():
+            send_selectors = (
+                'button[aria-label*="Send" i]',
+                'button[aria-label*="Kirim" i]',
+                'button.send-button',
+            )
+            for send_sel in send_selectors:
+                try:
+                    btn = self.page.locator(send_sel).first
+                    if (
+                        await btn.count() > 0
+                        and await btn.is_visible()
+                        and await btn.is_enabled()
+                    ):
+                        await btn.click(timeout=3_000)
+                        break
+                except Exception:
+                    continue
+
+        deadline = time.monotonic() + timeout_seconds
+        saw_generation = False
+        last_text = ""
+        stable_ticks = 0
+        expected_min_count = prev_count + 1
+
+        while time.monotonic() < deadline:
+            if "accounts.google.com" in (self.page.url or "").lower():
+                self.is_logged_in = False
+                raise RuntimeError(
+                    "Sesi akun Google terputus (logout) saat memproses jawaban — silakan login ulang via VNC"
+                )
+
+            generating = await self._is_generating()
+            if generating:
+                saw_generation = True
+                stable_ticks = 0
+                await self.page.wait_for_timeout(400)
+                continue
+
+            current_text = await self._read_latest_response_text(
+                prev_selector, expected_min_count
+            )
+            if current_text:
+                if saw_generation:
+                    if current_text == last_text:
+                        stable_ticks += 1
+                    else:
+                        last_text = current_text
+                        stable_ticks = 0
+                    if stable_ticks >= 2:
+                        return current_text
+                else:
+                    if current_text == last_text:
+                        stable_ticks += 1
+                    else:
+                        last_text = current_text
+                        stable_ticks = 0
+                    # Jika tombol Stop sangat cepat hilang, tunggu teks stabil ~1.6 detik
+                    if stable_ticks >= 4:
+                        return current_text
+
+            await self.page.wait_for_timeout(400)
+
+        if last_text and not await self._is_generating():
+            return last_text
+
+        raise TimeoutError(
+            f"Timeout menunggu respons Gemini Web lebih dari {int(timeout_seconds)} detik."
+        )
+
+    @staticmethod
+    def _extract_json_dict(raw_text: str) -> dict[str, Any]:
+        """Ekstrak blok JSON pertama/terluar dari teks respons dan validasi sebagai dict."""
+        match = _JSON_OBJECT_RE.search(raw_text)
+        if not match:
+            raise ValueError(
+                "Respons Gemini Web tidak mengandung objek JSON yang valid."
+            )
+        try:
+            parsed = json.loads(match.group(0))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Gagal mem-parsing JSON dari Gemini Web: {exc}") from exc
+
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON dari Gemini Web harus berupa objek (dictionary).")
+        return parsed
+
+    async def scan_image(
+        self,
+        image_path: str,
+        prompt: str,
+        scan_type: ScanType = "student",
+    ) -> dict[str, Any]:
+        """Pindai gambar via Gemini Web dengan antrean lock berurutan dan manajemen sesi otomatis."""
+        if self.page is None or self.page.is_closed():
+            raise RuntimeError("Browser Gemini Web belum aktif atau telah tertutup.")
+
+        enforced_prompt = prompt.strip()
+        if "JSON mentah" not in enforced_prompt:
+            enforced_prompt = (
+                f"{enforced_prompt}\n\n"
+                "ATURAN OUTPUT WAJIB: Kembalikan HANYA JSON mentah yang valid sesuai skema, "
+                "tanpa blok markdown ```json dan tanpa teks tambahan apa pun."
+            )
+
+        async with self.lock:
+            try:
+                current_url = (self.page.url or "").lower()
+                needs_fresh_chat = (
+                    scan_type == "answer_key"
+                    or self.force_new_chat
+                    or self.student_scan_count >= self.max_scans_per_session
+                    or "gemini.google.com" not in current_url
+                )
+
+                if needs_fresh_chat:
+                    await self._start_fresh_chat(thinking_mode="Medium")
+                else:
+                    logged_in = await self._check_logged_in(navigate_if_blank=False)
+                    if not logged_in:
+                        raise RuntimeError(
+                            "Sesi akun Google terputus (logout) — silakan login ulang via VNC"
+                        )
+
+                prev_selector, prev_count = await self._get_response_elements()
+                await self._upload_image(image_path)
+                raw_response = await self._send_prompt_and_wait(
+                    enforced_prompt,
+                    prev_selector=prev_selector,
+                    prev_count=prev_count,
+                    timeout_seconds=RESPONSE_TIMEOUT_SECONDS,
+                )
+                result = self._extract_json_dict(raw_response)
+
+                if scan_type == "student":
+                    self.student_scan_count += 1
+                self.is_logged_in = True
+                self.fallback_alert_sent = False
+                return result
+            except Exception:
+                # Reset chat pada scan berikutnya agar tidak menyisakan state/gambar menggantung
+                self.force_new_chat = True
+                raise
+            finally:
+                if scan_type == "answer_key":
+                    self.force_new_chat = True
+                    self.student_scan_count = 0

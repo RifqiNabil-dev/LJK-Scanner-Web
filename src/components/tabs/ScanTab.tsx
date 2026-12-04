@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { AlertTriangle, Camera, Loader2, Maximize2, Sparkles } from "lucide-react";
 import { toast } from "sonner";
+import { ScannerStatusBanners } from "@/components/ScannerStatusBanners";
 import { AiScanReview } from "@/components/tabs/AiScanReview";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,10 +16,12 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import type { ScannerStatusController } from "@/hooks/useScannerStatus";
 import {
   confirmAiResult,
   discardLiveDraft,
   isApiError,
+  isServerOfflineError,
   scanAiSheet,
   scanSheet,
   subscribeLiveScanEvents,
@@ -29,6 +32,8 @@ import type { AiGradedItem, AiScanDraft, Exam, ScanResult } from "@/types/omr";
 
 interface ScanTabProps {
   activeExam: Exam | null;
+  scanner: ScannerStatusController;
+  onReconnect?: () => void;
   onSwitchToCreate: () => void;
 }
 
@@ -37,7 +42,12 @@ const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
 const PRESS =
   "transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97]";
 
-export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
+export function ScanTab({
+  activeExam,
+  scanner,
+  onReconnect,
+  onSwitchToCreate,
+}: ScanTabProps) {
   const reduceMotion = useReducedMotion();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -60,6 +70,13 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
 
   const isAiExam = activeExam?.exam_type === "ai_vision";
   const activeExamId = activeExam?.id ?? null;
+
+  const checkScannerStatus = scanner.checkStatus;
+  const reportScanResult = scanner.reportScanResult;
+
+  useEffect(() => {
+    void checkScannerStatus();
+  }, [activeExamId, checkScannerStatus]);
 
   useEffect(() => {
     return () => abortRef.current?.abort();
@@ -94,6 +111,7 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
           if (event.kind === "ai_draft") {
             setAiDraft(event.payload);
             setOmrResult(null);
+            reportScanResult(event.payload, "Lembar jawaban yang masuk");
             if (event.type === "scan_updated") {
               toast.info(
                 `Hasil scan baru masuk (${event.payload.student_identifier || "Tanpa Nama"})`
@@ -143,9 +161,16 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
         }
       },
     });
-  }, [activeExamId]);
+  }, [activeExamId, reportScanResult]);
 
   const handleOpenCamera = () => {
+    if (scanner.isOffline) {
+      return;
+    }
+    if (isAiExam && scanner.isFallback && !scanner.fallbackConsentAccepted) {
+      scanner.reopenFallbackDialog();
+      return;
+    }
     if (!isAiExam && !studentIdentifier.trim()) {
       setError("Isi nama atau nomor absen siswa sebelum memotret LJK.");
       nameInputRef.current?.focus();
@@ -201,6 +226,7 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
         setOmrResult(null);
         setIsPreviewOpen(false);
         setPreviewItem(null);
+        scanner.reportScanResult(draft, "Lembar jawaban ini");
         toast.success("Koreksi otomatis selesai — silakan tinjau nilai sebelum disimpan");
       } else {
         const data = await scanSheet(
@@ -224,9 +250,17 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
       if (controller.signal.aborted) {
         return;
       }
-      const message = isApiError(err) ? err.message : "Gagal mengirim foto lembar jawaban.";
-      setError(message);
-      toast.error("Koreksi gagal");
+      if (isServerOfflineError(err)) {
+        scanner.reportServerOffline();
+        setError(
+          "Server pemindai sedang offline (kemungkinan gangguan listrik atau jaringan di server). Silakan coba beberapa saat lagi."
+        );
+        toast.error("Server pemindai sedang offline");
+      } else {
+        const message = isApiError(err) ? err.message : "Gagal mengirim foto lembar jawaban.";
+        setError(message);
+        toast.error("Koreksi gagal");
+      }
     } finally {
       if (abortRef.current === controller) {
         isLocalScanningRef.current = false;
@@ -299,24 +333,31 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
 
   if (!activeExam) {
     return (
-      <Card className="border border-border bg-card ring-0">
-        <CardHeader>
-          <CardTitle className="text-base font-semibold">Scan LJK</CardTitle>
-          <CardDescription>
-            Pilih sesi ujian di bagian atas atau buat sesi baru sebelum memindai LJK.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <Button
-            type="button"
-            variant="outline"
-            className={`h-10 border-border bg-card text-foreground hover:bg-secondary ${PRESS}`}
-            onClick={onSwitchToCreate}
-          >
-            Buat ujian baru
-          </Button>
-        </CardContent>
-      </Card>
+      <div className="space-y-4">
+        <ScannerStatusBanners
+          scanner={scanner}
+          showFallbackWarning={false}
+          onRetryReconnect={onReconnect}
+        />
+        <Card className="border border-border bg-card ring-0">
+          <CardHeader>
+            <CardTitle className="text-base font-semibold">Scan LJK</CardTitle>
+            <CardDescription>
+              Pilih sesi ujian di bagian atas atau buat sesi baru sebelum memindai LJK.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Button
+              type="button"
+              variant="outline"
+              className={`h-10 border-border bg-card text-foreground hover:bg-secondary ${PRESS}`}
+              onClick={onSwitchToCreate}
+            >
+              Buat ujian baru
+            </Button>
+          </CardContent>
+        </Card>
+      </div>
     );
   }
 
@@ -326,6 +367,12 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
 
   return (
     <div className="space-y-4 pb-[calc(7rem+env(safe-area-inset-bottom))] sm:pb-0">
+      <ScannerStatusBanners
+        scanner={scanner}
+        showFallbackWarning={isAiExam}
+        onRetryReconnect={onReconnect}
+      />
+
       <Card className="border border-border bg-card ring-0">
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -470,7 +517,7 @@ export function ScanTab({ activeExam, onSwitchToCreate }: ScanTabProps) {
         <Button
           type="button"
           onClick={handleOpenCamera}
-          disabled={isScanning || isSavingAi}
+          disabled={isScanning || isSavingAi || scanner.isOffline}
           className={`h-14 min-h-14 w-full gap-2 bg-primary text-base font-semibold text-primary-foreground hover:bg-primary/90 sm:w-auto sm:px-6 ${PRESS}`}
         >
           {isScanning ? (

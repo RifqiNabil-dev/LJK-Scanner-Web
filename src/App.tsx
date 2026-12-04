@@ -14,6 +14,7 @@ import { ScanTab } from "@/components/tabs/ScanTab";
 import { Button } from "@/components/ui/button";
 import { Toaster } from "@/components/ui/sonner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useScannerStatus } from "@/hooks/useScannerStatus";
 import { ApiError, getExams, isApiError } from "@/lib/api";
 import {
   clearWorkspace,
@@ -54,6 +55,7 @@ export function App() {
   );
   const [apiError, setApiError] = useState<ApiError | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const scanner = useScannerStatus();
 
   const applyLoadedExams = useCallback((data: Exam[]) => {
     setExams(data);
@@ -151,6 +153,12 @@ export function App() {
     [exams, selectedExamId]
   );
 
+  const handleReconnect = useCallback(() => {
+    if (teacherCode && apiError?.isUnreachable) {
+      void handleRefreshExams();
+    }
+  }, [apiError?.isUnreachable, handleRefreshExams, teacherCode]);
+
   const handleTabChange = (value: string) => {
     if (isAppTab(value)) {
       setActiveTab(value);
@@ -165,7 +173,7 @@ export function App() {
         onSelectExam={setSelectedExamId}
         onRefreshExams={() => void handleRefreshExams()}
         isLoadingExams={isLoadingExams}
-        isBackendOffline={Boolean(apiError?.isUnreachable)}
+        isBackendOffline={Boolean(apiError?.isUnreachable) || scanner.isOffline}
         teacherCode={teacherCode}
         teacherName={workspace?.name ?? ""}
         onSwitchWorkspace={handleSwitchWorkspace}
@@ -238,12 +246,18 @@ export function App() {
             <ScanTab
               key={activeExam ? String(activeExam.id) : "none"}
               activeExam={activeExam}
+              scanner={scanner}
+              onReconnect={handleReconnect}
               onSwitchToCreate={() => setActiveTab("create")}
             />
           </TabsContent>
 
           <TabsContent value="create" className="mt-0">
-            <CreateExamTab onCreated={handleExamCreated} />
+            <CreateExamTab
+              scanner={scanner}
+              onReconnect={handleReconnect}
+              onCreated={handleExamCreated}
+            />
           </TabsContent>
 
           <TabsContent value="results" className="mt-0">

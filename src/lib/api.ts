@@ -10,6 +10,8 @@ import type {
   ExtractedKeyResponse,
   LiveSyncEvent,
   ScanResult,
+  ScannerEngine,
+  ScannerStatus,
   Workspace,
 } from "@/types/omr";
 
@@ -22,6 +24,7 @@ function isTeacherScoped(path: string): boolean {
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const STATUS_TIMEOUT_MS = 5_000;
 const SCAN_TIMEOUT_MS = 60_000;
 const AI_TIMEOUT_MS = 90_000;
 const UNREACHABLE_HTTP_STATUSES = new Set([502, 503, 504, 521, 522, 523, 524]);
@@ -59,6 +62,10 @@ export class ApiError extends Error {
 
 export function isApiError(error: unknown): error is ApiError {
   return error instanceof ApiError;
+}
+
+export function isServerOfflineError(error: unknown): boolean {
+  return isApiError(error) && error.isUnreachable;
 }
 
 export function getApiBaseUrl(): string {
@@ -102,7 +109,10 @@ interface RequestOptions {
   timeoutMs?: number;
 }
 
-async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
+async function requestJsonWithHeaders<T>(
+  path: string,
+  options: RequestOptions = {}
+): Promise<{ data: T; headers: Headers }> {
   const baseUrl = requireApiBaseUrl();
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
   const url = `${baseUrl}${normalizedPath}`;
@@ -199,7 +209,7 @@ async function requestJson<T>(path: string, options: RequestOptions = {}): Promi
     const isUnreachable = UNREACHABLE_HTTP_STATUSES.has(response.status);
     const serverDetail = extractErrorMessage(parsedBody);
     const message = isUnreachable
-      ? "Server sedang tidak tersedia. Coba beberapa saat lagi."
+      ? "Server pemindai sedang offline (kemungkinan gangguan listrik atau jaringan di server). Silakan coba beberapa saat lagi."
       : serverDetail ?? `Permintaan gagal diproses (kode ${response.status}).`;
 
     throw new ApiError(message, {
@@ -210,7 +220,41 @@ async function requestJson<T>(path: string, options: RequestOptions = {}): Promi
     });
   }
 
-  return parsedBody as T;
+  return { data: parsedBody as T, headers: response.headers };
+}
+
+async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const { data } = await requestJsonWithHeaders<T>(path, options);
+  return data;
+}
+
+function mergeScannerMeta<T extends { engine_used?: ScannerEngine; is_fallback?: boolean }>(
+  data: T,
+  headers: Headers
+): T {
+  const headerEngine = headers.get("X-Scanner-Engine")?.trim();
+  const headerFallback = headers.get("X-Scanner-Fallback")?.trim().toLowerCase();
+
+  const engineUsed: ScannerEngine | undefined =
+    data.engine_used ??
+    (headerEngine === "gemini_web" || headerEngine === "ai_studio"
+      ? headerEngine
+      : undefined);
+
+  const isFallback: boolean | undefined =
+    typeof data.is_fallback === "boolean"
+      ? data.is_fallback
+      : headerFallback === "true"
+        ? true
+        : headerFallback === "false"
+          ? false
+          : undefined;
+
+  return {
+    ...data,
+    ...(engineUsed !== undefined ? { engine_used: engineUsed } : {}),
+    ...(isFallback !== undefined ? { is_fallback: isFallback } : {}),
+  };
 }
 
 interface RawWorkspace {
@@ -299,6 +343,16 @@ export async function scanSheet(
   });
 }
 
+export async function getScannerStatus(
+  signal?: AbortSignal
+): Promise<ScannerStatus> {
+  return requestJson<ScannerStatus>("/api/scanner/status", {
+    method: "GET",
+    signal,
+    timeoutMs: STATUS_TIMEOUT_MS,
+  });
+}
+
 export async function extractAnswerKeyFromPhoto(
   file: File,
   signal?: AbortSignal
@@ -306,12 +360,16 @@ export async function extractAnswerKeyFromPhoto(
   const formData = new FormData();
   formData.append("file", file);
 
-  return requestJson<ExtractedKeyResponse>("/ai/extract-key", {
-    method: "POST",
-    body: formData,
-    signal,
-    timeoutMs: AI_TIMEOUT_MS,
-  });
+  const { data, headers } = await requestJsonWithHeaders<ExtractedKeyResponse>(
+    "/ai/extract-key",
+    {
+      method: "POST",
+      body: formData,
+      signal,
+      timeoutMs: AI_TIMEOUT_MS,
+    }
+  );
+  return mergeScannerMeta(data, headers);
 }
 
 export async function scanAiSheet(
@@ -324,7 +382,7 @@ export async function scanAiSheet(
   formData.append("student_identifier", studentIdentifier);
   formData.append("file", file);
 
-  return requestJson<AiScanDraft>(
+  const { data, headers } = await requestJsonWithHeaders<AiScanDraft>(
     `/scan-ai/${encodeURIComponent(String(examId))}`,
     {
       method: "POST",
@@ -333,6 +391,7 @@ export async function scanAiSheet(
       timeoutMs: AI_TIMEOUT_MS,
     }
   );
+  return mergeScannerMeta(data, headers);
 }
 
 export async function confirmAiResult(

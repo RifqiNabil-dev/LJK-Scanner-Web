@@ -7,12 +7,13 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import tempfile
 import time
 from typing import Dict, List, Literal
 import uuid
 
 import cv2
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -20,13 +21,18 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from app.ai_grader import (
     AiGradedItem,
     RubricItem,
+    build_extract_key_prompt,
+    build_grading_prompt,
     extract_answer_key_from_image,
     grade_sheet_with_ai,
     is_ai_enabled,
+    normalize_extracted_key,
+    normalize_graded_draft,
     summarize_ai_grades,
 )
 from app.database import BASE_DIR, WIB, get_db, init_db, is_turso_enabled, now_wib_str
 from app.feature_align import align_to_template
+from app.gemini_browser import GeminiWebScanner, ScanType
 from app.image_loader import load_image_from_bytes
 from app.live_sync import live_sync
 from app.omr_reader import grade_aligned_ljk
@@ -48,6 +54,12 @@ SCAN_IMAGE_RETENTION_DAYS = max(1, int(os.getenv("SCAN_IMAGE_RETENTION_DAYS", "3
 WORKSPACE_REGISTRATION_PIN = os.getenv("WORKSPACE_REGISTRATION_PIN", "").strip()
 AI_GLOBAL_DAILY_LIMIT = max(1, int(os.getenv("AI_GLOBAL_DAILY_LIMIT", "500")))
 AI_WORKSPACE_HOURLY_LIMIT = max(1, int(os.getenv("AI_WORKSPACE_HOURLY_LIMIT", "100")))
+USE_GEMINI_WEB = os.getenv("USE_GEMINI_WEB", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+gemini_web_scanner: GeminiWebScanner | None = None
 RAW_ALLOWED_ORIGINS = os.getenv(
     "ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
 )
@@ -93,19 +105,38 @@ def cleanup_old_scan_images(max_age_days: int = SCAN_IMAGE_RETENTION_DAYS) -> No
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global gemini_web_scanner
     init_db()
     if SAVE_SCAN_IMAGES:
         SCANS_DIR.mkdir(parents=True, exist_ok=True)
         cleanup_old_scan_images()
+    if USE_GEMINI_WEB:
+        gemini_web_scanner = GeminiWebScanner()
+        try:
+            await gemini_web_scanner.start()
+            await gemini_web_scanner._check_logged_in()
+        except Exception as exc:
+            logger.exception("Gagal menginisialisasi GeminiWebScanner saat boot; fallback ke AI Studio")
+            gemini_web_scanner.is_logged_in = False
+            await gemini_web_scanner.notify_fallback(
+                f"Gagal menjalankan browser Gemini Web saat boot: {exc}"
+            )
     logger.info(
-        "LJK OMR Engine dimulai (database=%s, ai_ready=%s, save_scan_images=%s, invite_pin=%s)",
+        "LJK OMR Engine dimulai (database=%s, use_gemini_web=%s, gemini_web_logged_in=%s, ai_studio_ready=%s, save_scan_images=%s, invite_pin=%s)",
         "turso" if is_turso_enabled() else "sqlite",
+        USE_GEMINI_WEB,
+        bool(gemini_web_scanner and gemini_web_scanner.is_logged_in),
         is_ai_enabled(),
         SAVE_SCAN_IMAGES,
         bool(WORKSPACE_REGISTRATION_PIN),
     )
-    yield
-    live_sync.shutdown()
+    try:
+        yield
+    finally:
+        if gemini_web_scanner is not None:
+            await gemini_web_scanner.stop()
+            gemini_web_scanner = None
+        live_sync.shutdown()
 
 
 app = FastAPI(
@@ -122,6 +153,7 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-Teacher-Code"],
+    expose_headers=["X-Scanner-Engine", "X-Scanner-Fallback"],
 )
 
 
@@ -132,7 +164,7 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     if request.url.path.startswith(
-        ("/exams", "/results", "/scan", "/ai", "/workspaces")
+        ("/exams", "/results", "/scan", "/ai", "/workspaces", "/scanner", "/api/scanner")
     ):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
@@ -314,6 +346,68 @@ def health_check():
     return {"status": "online"}
 
 
+@app.get("/scanner/status")
+@app.get("/api/scanner/status")
+def get_scanner_status():
+    web_logged_in = bool(
+        USE_GEMINI_WEB
+        and gemini_web_scanner is not None
+        and gemini_web_scanner.is_logged_in
+    )
+    if web_logged_in:
+        return {
+            "status": "online",
+            "active_engine": "gemini_web",
+            "is_fallback": False,
+            "message": "Mesin utama Gemini App aktif dan siap memindai.",
+        }
+    if USE_GEMINI_WEB:
+        return {
+            "status": "online",
+            "active_engine": "ai_studio",
+            "is_fallback": True,
+            "message": "Sesi Gemini App terputus — menggunakan model cadangan AI Studio.",
+        }
+    return {
+        "status": "online",
+        "active_engine": "ai_studio",
+        "is_fallback": False,
+        "message": "Mesin pemindai Google AI Studio aktif.",
+    }
+
+
+def _is_any_ai_engine_configured() -> bool:
+    return USE_GEMINI_WEB or is_ai_enabled()
+
+
+async def _scan_via_gemini_web(
+    jpeg_bytes: bytes,
+    prompt: str,
+    scan_type: ScanType,
+) -> dict:
+    if gemini_web_scanner is None:
+        raise RuntimeError("GeminiWebScanner tidak aktif di server.")
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=f"ljk_{scan_type}_", suffix=".jpg", delete=False
+        ) as tmp_file:
+            tmp_file.write(jpeg_bytes)
+            tmp_path = tmp_file.name
+        return await gemini_web_scanner.scan_image(
+            image_path=tmp_path,
+            prompt=prompt,
+            scan_type=scan_type,
+        )
+    finally:
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 @app.post(
     "/workspaces",
     dependencies=[Depends(limit_requests("create_workspace", max_requests=5, window_seconds=60))],
@@ -385,10 +479,11 @@ def verify_workspace(code: str):
     dependencies=[Depends(limit_requests("ai_extract_key", max_requests=10, window_seconds=60))],
 )
 async def ai_extract_key(
+    response: Response,
     file: UploadFile = File(...),
     _teacher_code: str = Depends(enforce_ai_budget),
 ):
-    if not is_ai_enabled():
+    if not _is_any_ai_engine_configured():
         raise HTTPException(
             status_code=503,
             detail="Layanan koreksi AI belum dikonfigurasi di server.",
@@ -397,22 +492,70 @@ async def ai_extract_key(
     file_bytes = await read_limited_upload(file)
     try:
         jpeg_bytes = await asyncio.to_thread(encode_upright_jpeg, file_bytes)
-        extracted = await asyncio.to_thread(extract_answer_key_from_image, jpeg_bytes)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        logger.exception("Kesalahan saat mengekstrak kunci jawaban dengan AI")
-        if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
-            raise HTTPException(
-                status_code=429,
-                detail="Kuota AI sementara penuh. Tunggu 1 menit lalu coba lagi.",
-            ) from exc
+        logger.exception("Gagal memproses gambar kunci jawaban")
         raise HTTPException(
             status_code=500,
-            detail="Gagal mengekstrak kunci jawaban dari foto. Pastikan tulisan terlihat jelas lalu coba lagi.",
+            detail="Gagal membaca format foto kunci jawaban. Coba foto ulang.",
         ) from exc
 
-    return extracted.model_dump()
+    engine_used = "ai_studio"
+    is_fallback = False
+    extracted = None
+
+    if USE_GEMINI_WEB and gemini_web_scanner is not None:
+        try:
+            web_prompt = build_extract_key_prompt(include_json_schema=True)
+            raw_web = await _scan_via_gemini_web(
+                jpeg_bytes, web_prompt, scan_type="answer_key"
+            )
+            extracted = normalize_extracted_key(raw_web)
+            engine_used = "gemini_web"
+            is_fallback = False
+        except Exception as web_exc:
+            logger.warning(
+                "Ekstraksi kunci via Gemini Web gagal, beralih ke AI Studio: %s",
+                web_exc,
+            )
+            await gemini_web_scanner.notify_fallback(
+                f"Ekstraksi kunci via Gemini Web gagal: {web_exc}"
+            )
+            if not is_ai_enabled():
+                raise HTTPException(
+                    status_code=503,
+                    detail="Sesi Gemini App tidak tersedia dan cadangan AI Studio belum dikonfigurasi.",
+                ) from web_exc
+            is_fallback = True
+
+    if extracted is None:
+        try:
+            extracted = await asyncio.to_thread(extract_answer_key_from_image, jpeg_bytes)
+            engine_used = "ai_studio"
+            if USE_GEMINI_WEB:
+                is_fallback = True
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Kesalahan saat mengekstrak kunci jawaban dengan AI")
+            if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                raise HTTPException(
+                    status_code=429,
+                    detail="Kuota AI sementara penuh. Tunggu 1 menit lalu coba lagi.",
+                ) from exc
+            raise HTTPException(
+                status_code=500,
+                detail="Gagal mengekstrak kunci jawaban dari foto. Pastikan tulisan terlihat jelas lalu coba lagi.",
+            ) from exc
+
+    response.headers["X-Scanner-Engine"] = engine_used
+    response.headers["X-Scanner-Fallback"] = "true" if is_fallback else "false"
+    return {
+        **extracted.model_dump(),
+        "engine_used": engine_used,
+        "is_fallback": is_fallback,
+    }
 
 
 @app.post(
@@ -616,11 +759,12 @@ async def scan_ljk(
 )
 async def scan_ai_sheet(
     exam_id: int,
+    response: Response,
     student_identifier: str = Form(""),
     file: UploadFile = File(...),
     teacher_code: str = Depends(enforce_ai_budget),
 ):
-    if not is_ai_enabled():
+    if not _is_any_ai_engine_configured():
         raise HTTPException(
             status_code=503,
             detail="Layanan koreksi AI belum dikonfigurasi di server.",
@@ -649,20 +793,63 @@ async def scan_ai_sheet(
         ai_jpeg_bytes, preview_jpeg_bytes = await asyncio.to_thread(
             encode_ai_and_preview_jpeg, file_bytes
         )
-        draft = await asyncio.to_thread(grade_sheet_with_ai, ai_jpeg_bytes, rubric)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        logger.exception("Kesalahan koreksi AI (exam_id=%s)", exam_id)
-        if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
-            raise HTTPException(
-                status_code=429,
-                detail="Kuota AI sementara penuh. Tunggu 1 menit lalu coba lagi.",
-            ) from exc
+        logger.exception("Gagal memproses gambar lembar siswa (exam_id=%s)", exam_id)
         raise HTTPException(
             status_code=500,
-            detail="Gagal mengoreksi lembar jawaban dengan AI. Coba foto ulang dengan pencahayaan jelas.",
+            detail="Gagal membaca format foto lembar jawaban. Coba foto ulang.",
         ) from exc
+
+    engine_used = "ai_studio"
+    is_fallback = False
+    draft = None
+
+    if USE_GEMINI_WEB and gemini_web_scanner is not None:
+        try:
+            web_prompt = build_grading_prompt(rubric, include_json_schema=True)
+            raw_web = await _scan_via_gemini_web(
+                ai_jpeg_bytes, web_prompt, scan_type="student"
+            )
+            draft = normalize_graded_draft(raw_web, rubric)
+            engine_used = "gemini_web"
+            is_fallback = False
+        except Exception as web_exc:
+            logger.warning(
+                "Koreksi AI via Gemini Web gagal (exam_id=%s), beralih ke AI Studio: %s",
+                exam_id,
+                web_exc,
+            )
+            await gemini_web_scanner.notify_fallback(
+                f"Koreksi lembar siswa via Gemini Web gagal: {web_exc}"
+            )
+            if not is_ai_enabled():
+                raise HTTPException(
+                    status_code=503,
+                    detail="Sesi Gemini App tidak tersedia dan cadangan AI Studio belum dikonfigurasi.",
+                ) from web_exc
+            is_fallback = True
+
+    if draft is None:
+        try:
+            draft = await asyncio.to_thread(grade_sheet_with_ai, ai_jpeg_bytes, rubric)
+            engine_used = "ai_studio"
+            if USE_GEMINI_WEB:
+                is_fallback = True
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Kesalahan koreksi AI (exam_id=%s)", exam_id)
+            if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                raise HTTPException(
+                    status_code=429,
+                    detail="Kuota AI sementara penuh. Tunggu 1 menit lalu coba lagi.",
+                ) from exc
+            raise HTTPException(
+                status_code=500,
+                detail="Gagal mengoreksi lembar jawaban dengan AI. Coba foto ulang dengan pencahayaan jelas.",
+            ) from exc
 
     rubric_lookup = {item.number: item for item in rubric}
     summary = summarize_ai_grades(draft.items, rubric_lookup)
@@ -692,7 +879,11 @@ async def scan_ai_sheet(
         "ambiguous_count": summary["ambiguous_count"],
         "items": summary["items"],
         "preview_image_base64": f"data:image/jpeg;base64,{preview_b64}",
+        "engine_used": engine_used,
+        "is_fallback": is_fallback,
     }
+    response.headers["X-Scanner-Engine"] = engine_used
+    response.headers["X-Scanner-Fallback"] = "true" if is_fallback else "false"
     draft_id = live_sync.publish_scan(
         teacher_code, exam_id, "ai_draft", response_payload
     )

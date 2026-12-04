@@ -22,6 +22,15 @@ export type AiGradedStatus =
   | "BLANK"
   | "AMBIGUOUS";
 
+export type ScannerEngine = "gemini_web" | "ai_studio";
+
+export interface ScannerStatus {
+  status: string;
+  active_engine: ScannerEngine;
+  is_fallback: boolean;
+  message: string;
+}
+
 export interface Workspace {
   code: string;
   name: string;
@@ -37,6 +46,8 @@ export interface RubricItem {
 export interface ExtractedKeyResponse {
   detected_subject: string;
   items: RubricItem[];
+  engine_used?: ScannerEngine;
+  is_fallback?: boolean;
 }
 
 export interface Exam {
@@ -102,6 +113,8 @@ export interface AiScanDraft {
   ambiguous_count: number;
   items: AiGradedItem[];
   preview_image_base64: string;
+  engine_used?: ScannerEngine;
+  is_fallback?: boolean;
 }
 
 export interface ConfirmAiResultPayload {

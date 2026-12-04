@@ -162,6 +162,15 @@ export function AiScanReview({
   return (
     <Card className="border border-border bg-card ring-0">
       <CardContent className="space-y-5">
+        {draft.is_fallback ? (
+          <div
+            role="status"
+            className="rounded-lg border border-amber-500/40 bg-amber-50 px-3 py-2.5 text-xs font-medium text-amber-950 dark:border-amber-500/35 dark:bg-amber-950/40 dark:text-amber-200"
+          >
+            ⚠️ Lembar ini diproses menggunakan model cadangan (AI Studio). Periksa kembali hasil bacaan tulisan tangan sebelum menyimpan.
+          </div>
+        ) : null}
+
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4">
           <div>
             <p className="text-sm text-muted-foreground">

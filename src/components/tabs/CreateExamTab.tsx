@@ -1,11 +1,18 @@
-import { useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { Camera, Loader2, Plus, Sparkles, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { ScannerStatusBanners } from "@/components/ScannerStatusBanners";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { createExam, extractAnswerKeyFromPhoto, isApiError } from "@/lib/api";
+import type { ScannerStatusController } from "@/hooks/useScannerStatus";
+import {
+  createExam,
+  extractAnswerKeyFromPhoto,
+  isApiError,
+  isServerOfflineError,
+} from "@/lib/api";
 import { optimizeScanImage } from "@/lib/image";
 import {
   createDefaultSectionWeights,
@@ -21,6 +28,8 @@ import type {
 } from "@/types/omr";
 
 interface CreateExamTabProps {
+  scanner: ScannerStatusController;
+  onReconnect?: () => void;
   onCreated: (exam: Exam) => void;
 }
 
@@ -53,7 +62,11 @@ function formatPoints(value: number): string {
   return Number.isInteger(value) ? String(value) : value.toFixed(1);
 }
 
-export function CreateExamTab({ onCreated }: CreateExamTabProps) {
+export function CreateExamTab({
+  scanner,
+  onReconnect,
+  onCreated,
+}: CreateExamTabProps) {
   const keyPhotoInputRef = useRef<HTMLInputElement>(null);
 
   const [examType, setExamType] = useState<ExamType>("omr");
@@ -69,9 +82,18 @@ export function CreateExamTab({ onCreated }: CreateExamTabProps) {
     () => createDefaultSectionWeights()
   );
   const [isExtracting, setIsExtracting] = useState(false);
+  const [extractedWithFallback, setExtractedWithFallback] = useState(false);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const checkScannerStatus = scanner.checkStatus;
+
+  useEffect(() => {
+    if (examType === "ai_vision") {
+      void checkScannerStatus();
+    }
+  }, [examType, checkScannerStatus]);
 
   const { letters, ignored } = useMemo(() => parseKey(rawKey), [rawKey]);
 
@@ -84,6 +106,17 @@ export function CreateExamTab({ onCreated }: CreateExamTabProps) {
     const next = [...letters];
     next[index] = OPTIONS[(OPTIONS.indexOf(next[index]) + 1) % OPTIONS.length];
     setRawKey(next.join(""));
+  };
+
+  const handleOpenKeyPhotoPicker = () => {
+    if (scanner.isOffline) {
+      return;
+    }
+    if (scanner.isFallback && !scanner.fallbackConsentAccepted) {
+      scanner.reopenFallbackDialog();
+      return;
+    }
+    keyPhotoInputRef.current?.click();
   };
 
   const handleExtractKeyPhoto = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -109,6 +142,9 @@ export function CreateExamTab({ onCreated }: CreateExamTabProps) {
       }
 
       const extracted = await extractAnswerKeyFromPhoto(prepared);
+      scanner.reportScanResult(extracted, "Ekstraksi kunci jawaban ini");
+      setExtractedWithFallback(Boolean(extracted.is_fallback));
+
       if (extracted.items.length === 0) {
         setError("AI tidak menemukan jawaban pada foto. Pastikan foto jelas dan tegak.");
         return;
@@ -127,7 +163,15 @@ export function CreateExamTab({ onCreated }: CreateExamTabProps) {
 
       toast.success(`${weightedItems.length} nomor kunci berhasil diekstrak dari foto`);
     } catch (err) {
-      setError(isApiError(err) ? err.message : "Gagal mengekstrak kunci jawaban dari foto.");
+      if (isServerOfflineError(err)) {
+        scanner.reportServerOffline();
+        setError(
+          "Server pemindai sedang offline (kemungkinan gangguan listrik atau jaringan di server). Silakan coba beberapa saat lagi."
+        );
+        toast.error("Server pemindai sedang offline");
+      } else {
+        setError(isApiError(err) ? err.message : "Gagal mengekstrak kunci jawaban dari foto.");
+      }
     } finally {
       setIsExtracting(false);
     }
@@ -267,6 +311,7 @@ export function CreateExamTab({ onCreated }: CreateExamTabProps) {
       setTitle("");
       setClassName("");
       setRubric([]);
+      setExtractedWithFallback(false);
       onCreated(exam);
     } catch (err) {
       setError(isApiError(err) ? err.message : "Gagal membuat ujian.");
@@ -442,6 +487,12 @@ export function CreateExamTab({ onCreated }: CreateExamTabProps) {
             </>
           ) : (
             <div className="space-y-4">
+              <ScannerStatusBanners
+                scanner={scanner}
+                showFallbackWarning={examType === "ai_vision"}
+                onRetryReconnect={onReconnect}
+              />
+
               <div className="flex flex-col gap-3 rounded-lg border border-border bg-background p-4 sm:flex-row sm:items-center sm:justify-between">
                 <div className="space-y-0.5">
                   <p className="text-sm font-semibold text-foreground">
@@ -461,8 +512,8 @@ export function CreateExamTab({ onCreated }: CreateExamTabProps) {
                 <Button
                   type="button"
                   variant="outline"
-                  disabled={isExtracting || isSubmitting}
-                  onClick={() => keyPhotoInputRef.current?.click()}
+                  disabled={isExtracting || isSubmitting || scanner.isOffline}
+                  onClick={handleOpenKeyPhotoPicker}
                   className={`h-10 shrink-0 gap-1.5 border-border bg-card text-foreground hover:bg-secondary ${PRESS}`}
                 >
                   {isExtracting ? (
@@ -473,6 +524,15 @@ export function CreateExamTab({ onCreated }: CreateExamTabProps) {
                   {isExtracting ? "Membaca kunci..." : "Foto / Unggah Kunci"}
                 </Button>
               </div>
+
+              {extractedWithFallback && rubric.length > 0 ? (
+                <div
+                  role="status"
+                  className="rounded-lg border border-amber-500/40 bg-amber-50 px-3 py-2.5 text-xs font-medium text-amber-950 dark:border-amber-500/35 dark:bg-amber-950/40 dark:text-amber-200"
+                >
+                  ⚠️ Kunci jawaban ini diekstrak menggunakan model cadangan (AI Studio). Periksa kembali setiap nomor dan teks jawaban sebelum menyimpan ujian.
+                </div>
+              ) : null}
 
               <div className="space-y-2">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
