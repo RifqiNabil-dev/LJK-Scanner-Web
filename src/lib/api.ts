@@ -26,7 +26,7 @@ function isTeacherScoped(path: string): boolean {
 const DEFAULT_TIMEOUT_MS = 15_000;
 const STATUS_TIMEOUT_MS = 5_000;
 const SCAN_TIMEOUT_MS = 60_000;
-const AI_TIMEOUT_MS = 150_000;
+const AI_TIMEOUT_MS = 180_000;
 const UNREACHABLE_HTTP_STATUSES = new Set([502, 503, 504, 521, 522, 523, 524]);
 
 export type ApiErrorCode =

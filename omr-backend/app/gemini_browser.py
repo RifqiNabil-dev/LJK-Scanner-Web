@@ -14,7 +14,7 @@ logger = logging.getLogger("omr-backend")
 GEMINI_APP_URL = "https://gemini.google.com/app"
 DEFAULT_PROFILE_DIR = "/opt/gemini-profile"
 DEFAULT_MAX_SCANS_PER_SESSION = 12
-DEFAULT_RESPONSE_TIMEOUT_SECONDS = 120
+DEFAULT_RESPONSE_TIMEOUT_SECONDS = 150
 CHROME_CRASH_LOCK_FILES = ("SingletonLock", "SingletonSocket", "SingletonCookie")
 
 ScanType = Literal["answer_key", "student"]
@@ -362,12 +362,16 @@ class GeminiWebScanner:
 
             trigger_candidates = (
                 self.page.locator("bard-mode-switcher button"),
+                self.page.locator("bard-mode-switcher"),
                 self.page.locator('[data-test-id*="bard-mode" i]'),
                 self.page.locator('[data-test-id*="mode-switcher" i] button'),
                 self.page.locator('button:has-text("Hydrogen")'),
                 self.page.locator('[role="button"]:has-text("Hydrogen")'),
+                self.page.get_by_text("Hydrogen", exact=True),
                 self.page.locator('button:has-text("Otomatis")'),
+                self.page.get_by_text("Otomatis", exact=True),
                 self.page.locator('button:has-text("Auto")'),
+                self.page.get_by_text("Auto", exact=True),
                 self.page.get_by_role("button", name=_MODE_PILL_RE),
                 self.page.locator('[aria-haspopup="menu"]:has-text("Hydrogen")'),
                 self.page.locator('[aria-haspopup="menu"]:has-text("Low")'),
@@ -425,75 +429,96 @@ class GeminiWebScanner:
                 target_texts = (thinking_mode,)
             target_re = re.compile(target_pattern, re.IGNORECASE)
 
+            if trigger_label and target_re.search(trigger_label):
+                logger.info(
+                    "Mode berpikir Gemini Web sudah aktif pada '%s'.",
+                    trigger_label,
+                )
+                return
+
             await mode_trigger.click(timeout=5_000)
-            await self.page.wait_for_timeout(450)
+            await self.page.wait_for_timeout(500)
+
+            # Pastikan menu benar-benar terbuka (menu Gemini bisa berada di luar .cdk-overlay-container)
+            menu_probe = self.page.locator(
+                ':text("Tingkat penalaran"), :text("Thinking level"), :text("Reasoning level"), '
+                ':text("Bantuan sehari-hari"), :text("Menengah"), :text("Medium")'
+            )
+            if await menu_probe.count() == 0:
+                try:
+                    await mode_trigger.locator("..").click(timeout=3_000)
+                    await self.page.wait_for_timeout(500)
+                except Exception:
+                    pass
 
             # Tahap 2: jika ada submenu "Tingkat penalaran" / "Thinking level", buka submenunya dulu
-            overlay = self.page.locator(".cdk-overlay-container")
             submenu_candidates = (
-                overlay.get_by_role("menuitem", name=_SUBMENU_TRIGGER_RE),
-                overlay.get_by_role("button", name=_SUBMENU_TRIGGER_RE),
-                overlay.locator('button:has-text("Tingkat penalaran")'),
-                overlay.locator('[role="menuitem"]:has-text("Tingkat penalaran")'),
-                overlay.locator('button:has-text("Thinking level")'),
-                overlay.locator('button:has-text("Reasoning level")'),
-                overlay.locator(':text("Tingkat penalaran")'),
+                self.page.get_by_role("menuitem", name=_SUBMENU_TRIGGER_RE),
+                self.page.get_by_role("button", name=_SUBMENU_TRIGGER_RE),
+                self.page.get_by_text("Tingkat penalaran", exact=False),
+                self.page.get_by_text("Thinking level", exact=False),
+                self.page.get_by_text("Reasoning level", exact=False),
+                self.page.locator('button:has-text("Tingkat penalaran")'),
+                self.page.locator('[role="menuitem"]:has-text("Tingkat penalaran")'),
             )
             for sub_cand in submenu_candidates:
                 try:
                     if await sub_cand.count() > 0 and await sub_cand.first.is_visible():
                         await sub_cand.first.hover(timeout=3_000)
-                        await self.page.wait_for_timeout(350)
-                        # Jika hover belum membuka submenu, klik langsung item submenu
-                        if await overlay.locator(':text("Menengah"), :text("Medium")').count() == 0:
+                        await self.page.wait_for_timeout(400)
+                        target_probe = self.page.get_by_text(target_texts[0], exact=True)
+                        if await target_probe.count() == 0 or not await target_probe.first.is_visible():
                             await sub_cand.first.click(timeout=3_000)
-                            await self.page.wait_for_timeout(350)
+                            await self.page.wait_for_timeout(400)
                         break
                 except Exception:
                     continue
 
-            # Tahap 3: pilih opsi "Menengah" / "Medium"
+            # Tahap 3: pilih opsi "Menengah" / "Medium" di seluruh halaman (termasuk popover/shadow DOM)
             option_candidates = [
-                overlay.get_by_role("menuitem", name=target_re),
-                overlay.get_by_role("menuitemradio", name=target_re),
-                overlay.get_by_role("option", name=target_re),
-                overlay.get_by_role("button", name=target_re),
+                self.page.get_by_role("menuitem", name=target_re),
+                self.page.get_by_role("menuitemradio", name=target_re),
+                self.page.get_by_role("option", name=target_re),
+                self.page.get_by_role("button", name=target_re),
             ]
             for label in target_texts:
                 option_candidates.extend(
                     [
-                        overlay.locator(f'button:has-text("{label}")'),
-                        overlay.locator(f'[role="menuitem"]:has-text("{label}")'),
-                        overlay.locator(f'[role="menuitemradio"]:has-text("{label}")'),
-                        overlay.locator(f':text("{label}")'),
+                        self.page.get_by_text(label, exact=True),
+                        self.page.locator(f'button:has-text("{label}")'),
+                        self.page.locator(f'[role="menuitem"]:has-text("{label}")'),
+                        self.page.locator(f'[role="menuitemradio"]:has-text("{label}")'),
                     ]
                 )
 
             for option in option_candidates:
                 try:
-                    if await option.count() > 0 and await option.first.is_visible():
-                        await option.first.click(timeout=5_000)
-                        await self.page.wait_for_timeout(300)
-                        await self._dismiss_overlays()
-                        logger.info(
-                            "Mode berpikir Gemini Web disetel ke '%s' (trigger='%s').",
-                            thinking_mode,
-                            trigger_label,
-                        )
-                        return
+                    count = await option.count()
+                    for idx in range(count - 1, -1, -1):
+                        item = option.nth(idx)
+                        if await item.is_visible():
+                            await item.click(timeout=5_000)
+                            await self.page.wait_for_timeout(300)
+                            await self._dismiss_overlays()
+                            logger.info(
+                                "Mode berpikir Gemini Web disetel ke '%s' (trigger='%s').",
+                                thinking_mode,
+                                trigger_label,
+                            )
+                            return
                 except Exception:
                     continue
 
             try:
-                overlay_items = await self.page.evaluate(
-                    """() => Array.from(document.querySelectorAll('.cdk-overlay-container button, .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="option"]'))
-                        .filter(el => el.offsetParent !== null)
-                        .map(el => (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' '))
+                visible_menu_items = await self.page.evaluate(
+                    """() => Array.from(document.querySelectorAll('[role="menu"] *, [role="listbox"] *, [popover] *, .cdk-overlay-container *'))
+                        .filter(el => el.children.length === 0 && el.offsetParent !== null)
+                        .map(el => (el.innerText || '').trim().replace(/\\s+/g, ' '))
                         .filter(Boolean)
-                        .slice(0, 15)"""
+                        .slice(0, 20)"""
                 )
             except Exception:
-                overlay_items = []
+                visible_menu_items = []
 
             # Tutup menu jika opsi target tidak ditemukan agar tidak menghalangi input
             await self._dismiss_overlays()
@@ -501,7 +526,7 @@ class GeminiWebScanner:
                 "Opsi mode berpikir '%s' tidak ditemukan (trigger='%s', isi menu=%s).",
                 thinking_mode,
                 trigger_label,
-                overlay_items,
+                visible_menu_items,
             )
         except Exception as exc:
             await self._dismiss_overlays()
@@ -637,6 +662,7 @@ class GeminiWebScanner:
             return ("model-response", 0)
         for selector in (
             "model-response",
+            "response-container",
             ".model-response-text",
             '[data-message-author-role="model"]',
         ):
@@ -671,7 +697,7 @@ class GeminiWebScanner:
         return False
 
     async def _read_latest_response_text(self, selector: str, min_count: int) -> str:
-        """Ambil teks dari respons terbaru AI (hindari blok proses berpikir)."""
+        """Ambil teks dari respons terbaru AI (hindari blok proses berpikir & hindari hang 30s)."""
         if self.page is None:
             return ""
 
@@ -683,6 +709,7 @@ class GeminiWebScanner:
                 s
                 for s in (
                     "model-response",
+                    "response-container",
                     ".model-response-text",
                     '[data-message-author-role="model"]',
                 )
@@ -695,33 +722,82 @@ class GeminiWebScanner:
                 count = await loc.count()
                 if count >= max(1, min_count):
                     latest = loc.nth(count - 1)
-                    # Jika Gemini membungkus JSON di dalam blok <code>, baca langsung agar bebas teks header/tombol
-                    code_blocks = latest.locator("message-content pre code, message-content code-block code, .markdown pre code")
+                    # 1. Jika Gemini membungkus JSON di dalam blok <code>, baca langsung
+                    code_blocks = latest.locator(
+                        "message-content pre code, message-content code-block code, .markdown pre code, code-block code, pre code"
+                    )
                     code_count = await code_blocks.count()
                     if code_count > 0:
                         for idx in range(code_count - 1, -1, -1):
-                            code_text = (await code_blocks.nth(idx).inner_text() or "").strip()
-                            if "{" in code_text and "}" in code_text:
-                                return code_text
+                            try:
+                                code_text = (
+                                    await code_blocks.nth(idx).inner_text(timeout=2_000) or ""
+                                ).strip()
+                                if "{" in code_text and "}" in code_text:
+                                    return code_text
+                            except Exception:
+                                continue
 
-                    # Prioritaskan konten jawaban utama di dalam <message-content> (bukan model-thoughts)
+                    # 2. Konten jawaban utama di dalam <message-content> (bukan model-thoughts)
                     for inner_sel in (
                         "message-content .markdown",
                         "message-content",
+                        "structured-content-container .markdown",
+                        ".response-container-content .markdown",
                         ".markdown",
                         ".response-content",
                     ):
                         inner = latest.locator(inner_sel)
-                        if await inner.count() > 0:
-                            text = (await inner.last.inner_text() or "").strip()
-                            if text:
-                                return text
-                    text = (await latest.inner_text() or "").strip()
-                    if text:
-                        return text
+                        inner_count = await inner.count()
+                        if inner_count > 0:
+                            for idx in range(inner_count - 1, -1, -1):
+                                try:
+                                    node = inner.nth(idx)
+                                    if not await node.is_visible():
+                                        continue
+                                    text = (await node.inner_text(timeout=2_000) or "").strip()
+                                    if text:
+                                        return text
+                                except Exception:
+                                    continue
+
+                    # 3. Fallback: baca inner_text/text_content langsung dari kontainer respons
+                    try:
+                        text = (await latest.inner_text(timeout=2_000) or "").strip()
+                        if text:
+                            return text
+                    except Exception:
+                        text = (await latest.text_content(timeout=2_000) or "").strip()
+                        if text:
+                            return text
             except Exception:
                 continue
         return ""
+
+    async def _try_click_send_button(self) -> bool:
+        """Klik tombol Kirim/Send jika terlihat dan sudah aktif (unggah gambar selesai)."""
+        if self.page is None:
+            return False
+        send_selectors = (
+            'button[aria-label*="Kirim" i]',
+            'button[aria-label*="Send" i]',
+            'button.send-button',
+        )
+        for send_sel in send_selectors:
+            try:
+                btn = self.page.locator(send_sel).first
+                if await btn.count() == 0 or not await btn.is_visible():
+                    continue
+                if not await btn.is_enabled():
+                    continue
+                aria_disabled = (await btn.get_attribute("aria-disabled") or "").lower()
+                if aria_disabled == "true":
+                    continue
+                await btn.click(timeout=3_000)
+                return True
+            except Exception:
+                continue
+        return False
 
     async def _send_prompt_and_wait(
         self,
@@ -730,7 +806,7 @@ class GeminiWebScanner:
         prev_count: int,
         timeout_seconds: float | None = None,
     ) -> str:
-        """Isi kotak input Gemini, tekan Enter, dan tunggu respons hingga selesai."""
+        """Isi kotak input Gemini, tunggu unggahan siap & kirim, lalu tunggu respons selesai."""
         if self.page is None:
             raise RuntimeError("Tab browser Gemini Web tidak tersedia.")
         effective_timeout = (
@@ -746,35 +822,29 @@ class GeminiWebScanner:
         await editor.wait_for(state="visible", timeout=15_000)
         await editor.click(timeout=5_000)
         await editor.fill(prompt)
-        await self.page.wait_for_timeout(250)
-        await editor.press("Enter")
 
-        # Fallback klik tombol kirim jika Enter hanya membuat baris baru
-        await self.page.wait_for_timeout(500)
-        if not await self._is_generating():
-            send_selectors = (
-                'button[aria-label*="Send" i]',
-                'button[aria-label*="Kirim" i]',
-                'button.send-button',
-            )
-            for send_sel in send_selectors:
-                try:
-                    btn = self.page.locator(send_sel).first
-                    if (
-                        await btn.count() > 0
-                        and await btn.is_visible()
-                        and await btn.is_enabled()
-                    ):
-                        await btn.click(timeout=3_000)
-                        break
-                except Exception:
-                    continue
+        # Tunggu hingga tombol Kirim aktif (menandakan upload foto ke server Google sudah selesai)
+        sent = False
+        send_wait_deadline = time.monotonic() + 15.0
+        while time.monotonic() < send_wait_deadline:
+            if await self._try_click_send_button():
+                sent = True
+                break
+            await self.page.wait_for_timeout(300)
+
+        if not sent:
+            await editor.press("Enter")
+            await self.page.wait_for_timeout(500)
+            if not await self._is_generating():
+                await self._try_click_send_button()
 
         deadline = time.monotonic() + effective_timeout
         saw_generation = False
         last_text = ""
         stable_ticks = 0
+        retry_submit_count = 0
         expected_min_count = prev_count + 1
+        loop_started = time.monotonic()
 
         while time.monotonic() < deadline:
             if "accounts.google.com" in (self.page.url or "").lower():
@@ -787,6 +857,27 @@ class GeminiWebScanner:
             current_text = await self._read_latest_response_text(
                 prev_selector, expected_min_count
             )
+
+            # Jika 3-15 detik pertama belum ada tanda mulai & prompt masih tertahan di kotak input, kirim ulang
+            if (
+                not generating
+                and not saw_generation
+                and not current_text
+                and retry_submit_count < 3
+                and (time.monotonic() - loop_started) >= (3.0 * (retry_submit_count + 1))
+            ):
+                try:
+                    editor_text = (await editor.inner_text() or "").strip()
+                    if len(editor_text) > 20:
+                        retry_submit_count += 1
+                        logger.info(
+                            "Prompt masih di kotak input (upload gambar baru selesai); mencoba kirim ulang #%d.",
+                            retry_submit_count,
+                        )
+                        if not await self._try_click_send_button():
+                            await editor.press("Enter")
+                except Exception:
+                    pass
 
             if current_text:
                 if current_text == last_text:
@@ -818,6 +909,35 @@ class GeminiWebScanner:
         if last_text and self._try_parse_dict(last_text) is not None:
             return last_text
 
+        try:
+            editor_leftover = len((await editor.inner_text(timeout=2_000) or "").strip())
+        except Exception:
+            editor_leftover = -1
+        try:
+            still_generating = await self._is_generating()
+            dom_diag = await self.page.evaluate(
+                """() => ({
+                    url: location.href,
+                    modelResponse: document.querySelectorAll('model-response').length,
+                    responseContainer: document.querySelectorAll('response-container').length,
+                    messageContent: document.querySelectorAll('message-content').length,
+                    markdown: document.querySelectorAll('.markdown').length,
+                    tailText: (document.body.innerText || '').trim().slice(-240).replace(/\\s+/g, ' ')
+                })"""
+            )
+            await self.page.screenshot(path="/tmp/gemini_timeout.png")
+        except Exception:
+            still_generating = None
+            dom_diag = {}
+        logger.warning(
+            "Timeout Gemini Web (saw_generation=%s, still_generating=%s, last_text_len=%d, editor_leftover=%d, prev_count=%d, dom=%s).",
+            saw_generation,
+            still_generating,
+            len(last_text),
+            editor_leftover,
+            prev_count,
+            dom_diag,
+        )
         raise TimeoutError(
             f"Timeout menunggu respons Gemini Web lebih dari {int(effective_timeout)} detik."
         )

@@ -24,6 +24,7 @@ from app.ai_grader import (
     build_extract_key_prompt,
     build_grading_prompt,
     extract_answer_key_from_image,
+    extract_student_identity_from_header,
     grade_sheet_with_ai,
     is_ai_enabled,
     normalize_extracted_key,
@@ -39,6 +40,12 @@ from app.omr_reader import grade_aligned_ljk
 from app.rate_limit import limit_requests, rate_limiter
 
 logger = logging.getLogger("omr-backend")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    logger.addHandler(_handler)
+logger.setLevel(logging.INFO)
+logger.propagate = False
 
 TEMPLATE_IMG_PATH = BASE_DIR / "templates" / "master_template.jpg"
 CONFIG_PATH = BASE_DIR / "templates" / "ljk_config.json"
@@ -326,9 +333,12 @@ def encode_upright_jpeg(file_bytes: bytes, quality: int = 95) -> bytes:
     return buf.tobytes()
 
 
-def encode_ai_and_preview_jpeg(
-    file_bytes: bytes, ai_quality: int = 95, preview_quality: int = 75
-) -> tuple[bytes, bytes]:
+def encode_ai_preview_and_header_jpeg(
+    file_bytes: bytes,
+    ai_quality: int = 95,
+    preview_quality: int = 75,
+    header_crop_ratio: float = 0.25,
+) -> tuple[bytes, bytes, bytes]:
     photo_bgr = load_image_from_bytes(file_bytes)
     ok_ai, ai_buf = cv2.imencode(".jpg", photo_bgr, [cv2.IMWRITE_JPEG_QUALITY, ai_quality])
     if not ok_ai:
@@ -338,7 +348,13 @@ def encode_ai_and_preview_jpeg(
     )
     ai_bytes = ai_buf.tobytes()
     preview_bytes = prev_buf.tobytes() if ok_prev else ai_bytes
-    return ai_bytes, preview_bytes
+
+    height = photo_bgr.shape[0]
+    crop_h = max(min(height, 120), int(height * header_crop_ratio))
+    header_bgr = photo_bgr[:crop_h, :]
+    ok_hdr, hdr_buf = cv2.imencode(".jpg", header_bgr, [cv2.IMWRITE_JPEG_QUALITY, ai_quality])
+    header_bytes = hdr_buf.tobytes() if ok_hdr else ai_bytes
+    return ai_bytes, preview_bytes, header_bytes
 
 
 @app.get("/")
@@ -790,8 +806,8 @@ async def scan_ai_sheet(
 
     file_bytes = await read_limited_upload(file)
     try:
-        ai_jpeg_bytes, preview_jpeg_bytes = await asyncio.to_thread(
-            encode_ai_and_preview_jpeg, file_bytes
+        ai_jpeg_bytes, preview_jpeg_bytes, header_jpeg_bytes = await asyncio.to_thread(
+            encode_ai_preview_and_header_jpeg, file_bytes
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -805,8 +821,17 @@ async def scan_ai_sheet(
     engine_used = "ai_studio"
     is_fallback = False
     draft = None
+    header_identity_override: tuple[str, str] | None = None
 
     if USE_GEMINI_WEB and gemini_web_scanner is not None:
+        # Jalankan pembacaan nama di header (25% atas) secara paralel via AI Studio MEDIA_RESOLUTION_HIGH
+        # tanpa memengaruhi koreksi jawaban di Gemini Web dan tanpa menambah waktu tunggu.
+        header_task: asyncio.Task[tuple[str, str]] | None = None
+        if is_ai_enabled() and not student_identifier.strip():
+            header_task = asyncio.create_task(
+                asyncio.to_thread(extract_student_identity_from_header, header_jpeg_bytes)
+            )
+
         try:
             web_prompt = build_grading_prompt(rubric, include_json_schema=True)
             raw_web = await _scan_via_gemini_web(
@@ -815,7 +840,31 @@ async def scan_ai_sheet(
             draft = normalize_graded_draft(raw_web, rubric)
             engine_used = "gemini_web"
             is_fallback = False
+
+            if header_task is not None:
+                try:
+                    header_identity_override = await asyncio.wait_for(
+                        header_task, timeout=5.0
+                    )
+                    logger.info(
+                        "Identitas header paralel (AI Studio): nama='%s', nomor='%s'",
+                        header_identity_override[0],
+                        header_identity_override[1],
+                    )
+                except Exception as hdr_exc:
+                    logger.info(
+                        "Pembacaan nama header via AI Studio dilewati (%s); memakai hasil Gemini Web.",
+                        type(hdr_exc).__name__,
+                    )
         except Exception as web_exc:
+            if header_task is not None:
+                if not header_task.done():
+                    header_task.cancel()
+                else:
+                    try:
+                        header_task.exception()
+                    except BaseException:
+                        pass
             logger.warning(
                 "Koreksi AI via Gemini Web gagal (exam_id=%s), beralih ke AI Studio: %s",
                 exam_id,
@@ -857,6 +906,12 @@ async def scan_ai_sheet(
     manual_name = student_identifier.strip()[:120]
     detected_name = draft.detected_student_name.strip()[:120]
     detected_number = draft.detected_student_number.strip()[:40]
+    if header_identity_override is not None:
+        hdr_name, hdr_num = header_identity_override
+        if hdr_name:
+            detected_name = hdr_name
+        if hdr_num:
+            detected_number = hdr_num
     if manual_name:
         resolved_student = manual_name
     elif detected_number and detected_name:
